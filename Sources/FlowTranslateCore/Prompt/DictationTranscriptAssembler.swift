@@ -14,24 +14,28 @@ public enum DictationTranscriptAssembler {
     /// **The engine's contract decides, not a guess about the characters.**
     /// Apple's `DictationTranscriber` segments carry their own leading space, so
     /// adding a separator puts one inside a Chinese sentence; Nemotron's bare
-    /// words need one. A script-aware heuristic cannot tell which it is looking
-    /// at, and is wrong in both directions.
+    /// words need one, except between two Chinese or Japanese characters and after
+    /// a full-width mark.
     ///
     /// A side that already ends or begins with whitespace has written the join
     /// itself, and a second separator on top of it is the same defect in the
     /// other direction — a typed draft ending in a space meeting a bare segment,
     /// or a segment following a line break that would gain a leading space.
+    ///
+    /// - Parameter startsDictation: `left` was there before this dictation, so no
+    ///   engine has spaced this join and the script decides instead.
     public static func join(
         _ left: String,
         _ right: String,
-        segmentsCarryOwnSpacing: Bool
+        segmentsCarryOwnSpacing: Bool,
+        startsDictation: Bool = false
     ) -> String {
-        guard !left.isEmpty else { return right }
-        guard !right.isEmpty else { return left }
-        let alreadyJoined = segmentsCarryOwnSpacing
-            || (left.last?.isWhitespace ?? false)
-            || (right.first?.isWhitespace ?? false)
-        return alreadyJoined ? left + right : "\(left) \(right)"
+        guard let last = left.last else { return right }
+        guard let first = right.first else { return left }
+        let isSpaced = segmentsCarryOwnSpacing && !startsDictation || last.isWhitespace || first.isWhitespace
+        let needsNoSpace = TokenEstimator.isWrittenWithoutSpaces(last)
+            && (TokenEstimator.isWrittenWithoutSpaces(first) || last.isPunctuation)
+        return isSpaced || needsNoSpace ? left + right : "\(left) \(right)"
     }
 
     /// The text to insert, given the finalized transcript and the interim that was
@@ -52,7 +56,8 @@ public enum DictationTranscriptAssembler {
         transcript: String,
         carriedInterim: String,
         drainProducedText: Bool,
-        segmentsCarryOwnSpacing: Bool
+        segmentsCarryOwnSpacing: Bool,
+        startsDictation: Bool = false
     ) -> String {
         let spoken = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let carried = carriedInterim.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -60,16 +65,20 @@ public enum DictationTranscriptAssembler {
         // The drain superseded it.
         guard !drainProducedText else { return spoken }
         // Nothing was finalized after the interim — but it may have been finalized
-        // *before* the user pressed the key. Whitespace cannot decide that either,
-        // so it is stripped from both sides before comparing.
-        guard !strippingWhitespace(spoken).contains(strippingWhitespace(carried))
+        // *before* the user pressed the key, and then the transcript ends with it.
+        // The same words further up are only a phrase said twice. Words that were
+        // there before the dictation prove nothing about it.
+        guard startsDictation || !lettersAndDigits(spoken).hasSuffix(lettersAndDigits(carried))
         else { return spoken }
-        return join(spoken, carried, segmentsCarryOwnSpacing: segmentsCarryOwnSpacing)
+        // Untrimmed: its leading space may be the only join between two words, and so
+        // may the line break that ends a draft.
+        return join(startsDictation ? transcript : spoken, carriedInterim,
+                    segmentsCarryOwnSpacing: segmentsCarryOwnSpacing, startsDictation: startsDictation)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// `text` with every space, tab and newline removed.
-    static func strippingWhitespace(_ text: String) -> String {
-        text.filter { !$0.isWhitespace }
+    /// Finalizing revises spacing and punctuation, so neither may decide the comparison.
+    private static func lettersAndDigits(_ text: String) -> String {
+        text.filter { $0.isLetter || $0.isNumber }
     }
 }

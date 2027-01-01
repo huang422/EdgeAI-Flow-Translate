@@ -30,7 +30,7 @@ public enum TranscriptCorrectionGate {
         // The unit differs by script, so the floors aren't comparable: four words
         // is a sentence worth checking, while it takes roughly eight hanzi before
         // a line is more than a pleasantry.
-        return isCJKDominant(trimmed)
+        return TokenEstimator.isCJKDominant(trimmed)
             ? trimmed.count(where: { !$0.isWhitespace }) >= 8
             : trimmed.split(whereSeparator: \.isWhitespace).count >= 4
     }
@@ -68,17 +68,10 @@ public enum TranscriptCorrectionGate {
         guard !orig.isEmpty, !corr.isEmpty, corr != orig else { return false }
         guard !corr.contains("\n") else { return false }          // one line in, one line out
 
-        // The repair must not change the script.
-        //
-        // This gate guarded numbers, length and edit distance but not this, while
-        // both dictation gates have checked it from the start — and the model is
-        // the same Qwen, which is trained predominantly on Simplified and treats
-        // "keep the same language" as satisfied by it. So a Chinese meeting with
-        // AI transcript correction on could have its **recorded** transcript
-        // quietly converted, sentence by sentence, and the edit distance of a
-        // conversion sits comfortably under the 0.35 budget. The transcript feeds
-        // the summary and every export, so nothing downstream would have caught
-        // it either.
+        // The repair must not change the script. Qwen is trained predominantly on
+        // Simplified and treats "keep the same language" as satisfied by it, and the
+        // edit distance of a conversion sits comfortably under the 0.35 budget. The
+        // transcript feeds the summary and every export.
         //
         // Rejected rather than converted back, for the reason
         // `SimplifiedChineseDetector` documents: the mapping is lossy both ways,
@@ -106,14 +99,6 @@ public enum TranscriptCorrectionGate {
     }
 
     // MARK: - Internals
-
-    /// Whether CJK characters make up at least half the text — such text has no
-    /// spaces, so word-level tokenization would yield one giant token.
-    static func isCJKDominant(_ text: String) -> Bool {
-        let scalars = text.unicodeScalars.filter { !$0.properties.isWhitespace }
-        guard !scalars.isEmpty else { return false }
-        return scalars.filter(isCJK).count * 2 >= scalars.count
-    }
 
     /// Multiset of **positional** digit runs ("v2 costs 300" → ["2", "300"]).
     ///
@@ -163,7 +148,7 @@ public enum TranscriptCorrectionGate {
     /// Only the **invented** side is relaxed. Chinese numerals stay out of the
     /// "numbers were dropped" accounting: that is the check whose false positives
     /// made Chinese repairs impossible in the first place, and a run removed here
-    /// matches nothing in the original, so it cannot mask a real drop either.
+    /// matches no digit left in the original, so it cannot mask a real drop either.
     ///
     /// An actual invention is still caught — 三十 → "50" is not a value the
     /// original names, so it is rejected exactly as before.
@@ -172,7 +157,13 @@ public enum TranscriptCorrectionGate {
         guard !runs.isEmpty else { return runs }
         let spokenValues = ChineseNumerals.values(in: original)
         guard !spokenValues.isEmpty else { return runs }
+        // "升到 2 兩個測試" says 2 both ways, and the digit has to answer for itself.
+        var dictated = PassageRepairGate.counted(digitRuns(original))
         return runs.filter { run in
+            if let count = dictated[run], count > 0 {
+                dictated[run] = count - 1
+                return true
+            }
             guard let value = Int(run) else { return true }
             return !spokenValues.contains(value)
         }
@@ -187,16 +178,6 @@ public enum TranscriptCorrectionGate {
         case 0xFF10...0xFF19:                                        // ０-９
             return Character(UnicodeScalar(scalar.value - 0xFF10 + 0x30)!)
         default: return nil
-        }
-    }
-
-    private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x2E80...0x9FFF, 0xAC00...0xD7AF,
-             0xF900...0xFAFF, 0xFF00...0xFFEF, 0x20000...0x2FA1F:
-            return true
-        default:
-            return false
         }
     }
 

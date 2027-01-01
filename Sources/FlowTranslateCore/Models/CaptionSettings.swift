@@ -21,8 +21,8 @@ public enum TranslationEngine: String, Codable, Sendable, CaseIterable, Identifi
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
-        case .system: return "Apple 系統翻譯"
-        case .qwen: return "Qwen 模型"
+        case .system: return "Apple"
+        case .qwen: return "Qwen"
         }
     }
 }
@@ -59,16 +59,12 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
 
     /// Copy every prompt-half field from `other`.
     ///
-    /// **One list, used by both resets.** They each carried their own copy of the
-    /// same twelve field names, so adding a prompt setting meant remembering two
-    /// places: miss the first and "reset caption settings" silently wipes the new
-    /// field — the exact thing its doc promises not to do — and miss the second
-    /// and "reset prompt settings" quietly leaves it behind. Adding
-    /// `promptDictationEngine` had to touch both, which is how this got noticed.
+    /// **One list, used by both resets**, so a new prompt setting is added in one
+    /// place. Missing it here means that "reset caption settings" wipes it and
+    /// "reset prompt settings" leaves it behind.
     ///
     /// A compiler-enforced split (a nested `PromptSettings` struct) would be
-    /// better still, but it changes the persisted JSON shape and every call site;
-    /// this removes the drift between the two lists at no migration cost.
+    /// better still, but it changes the persisted JSON shape and every call site.
     private mutating func adoptPromptSettings(from other: CaptionSettings) {
         promptHotkeyEnabled = other.promptHotkeyEnabled
         promptDictationLanguage = other.promptDictationLanguage
@@ -104,17 +100,6 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
     /// call under-segment. Applies on the next Start.
     public var diarizationSensitivity: DiarizationSensitivity
 
-    /// **Experimental.** Keep the model's acoustic context across sentence
-    /// boundaries instead of resetting it at every finalize. The encoder carries
-    /// 3.36 s of left context (`att_context_size [42, 13]`) and the reset throws
-    /// it away, so the first words of each sentence are recognized cold.
-    ///
-    /// Off by default because the same reset also re-seeds the language lock and
-    /// clears the decoder state — keeping it may make the model continue the
-    /// previous sentence rather than start a new one. There is no WER harness in
-    /// this project, so this exists to be A/B'd on real speech.
-    public var keepAcousticContext: Bool
-
     // MARK: Transcript correction (accurate track — never the live captions)
 
     /// Whether the on-device Qwen model repairs finalized sentences in the
@@ -126,14 +111,9 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
 
     /// Whether ⌃⌥Space dictates from anywhere.
     ///
-    /// The only switch the Prompt tab has. There was also a master
-    /// `promptComposerEnabled` that hid the tab; it is gone. A primary feature
-    /// should not have a control capable of making it disappear — that one
-    /// removed the tab, the tab picker, and with them any way back, and the
-    /// checkbox that did it was drawn on the tab it removed.
-    ///
-    /// The hotkey is a genuine choice, because a global shortcut fires in every
-    /// application whether or not this one is in front.
+    /// The only switch the Prompt tab has: a primary feature should not have a
+    /// control that can make it disappear. The hotkey is a genuine choice, because a
+    /// global shortcut fires in every application whether or not this one is in front.
     public var promptHotkeyEnabled: Bool
     /// Which language prompt dictation is spoken in: `"en-US"`, `"zh-TW"` or
     /// `"auto"` for code-switched speech.
@@ -143,9 +123,8 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
     /// Chinese — and a "follow the captions" option tied them together for no
     /// reason beyond saving a download that the hint already discloses.
     ///
-    /// `"auto"` selects the multilingual weights, which is free when the
-    /// captions language is already non-Latin and an extra ~600 MB variant when
-    /// it is English.
+    /// `"auto"` selects the multilingual weights. Dictation has its own latency tier,
+    /// so that is a separate ~650 MB variant unless the captions use the same one.
     public var promptDictationLanguage: String
     /// Which recognizer dictation uses. See `DictationEngineChoice` — captions
     /// are deliberately not covered by it.
@@ -201,6 +180,13 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         set { promptRuleCategoriesOff = Set(RuleCategory.allCases).subtracting(newValue) }
     }
 
+    // MARK: Audio sources (the devices open only while a meeting runs)
+
+    /// Whether the user picked the microphone as a source.
+    public var captureMicrophone: Bool
+    /// Whether the user picked the Mac's own sound as a source.
+    public var captureSystemAudio: Bool
+
     // MARK: Input gain (help a quiet meeting participant clear the level gates)
 
     /// Fixed boost applied to the **system** audio input before the ASR, in dB
@@ -224,7 +210,10 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
     public var primaryLineOnTop: PrimaryLine
     /// How many finalized sentences of history to keep on screen in addition to the
     /// current one (clamped 0...2 → shows "now + N").
-    public var historyLineCount: Int
+    ///
+    /// **A new key, deliberately.** Values stored as `historyLineCount` were chosen when
+    /// one caption held a whole paragraph, so everyone starts once from the new default.
+    public var overlayHistoryCount: Int
     /// Interim-line rendering style.
     public var interimStyle: InterimStyle
     /// Overlay scrim opacity (0.4...0.9).
@@ -258,12 +247,11 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         clickThrough: Bool = true,
         asrTier: String = "560ms",
         // On by default: knowing who said what is core to a meeting transcript,
-        // and the labels flow into the summary and exports. Costs a ~60 MB model
+        // and the labels flow into the summary and exports. Costs a 14 MB model
         // and one pyannote inference per finalized sentence.
         diarizationEnabled: Bool = true,
         diarizationSensitivity: DiarizationSensitivity = .balanced,
         transcriptCorrectionEnabled: Bool = false,
-        keepAcousticContext: Bool = false,
         promptHotkeyEnabled: Bool = true,
         promptDictationLanguage: String = "auto",
         promptDictationEngine: DictationEngineChoice = .automatic,
@@ -275,13 +263,15 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         promptSymbolMode: PromptSymbolMode = .symbolsAssumeRulebook,
         promptLayout: PromptLayout = .claudeXML,
         promptRuleCategoriesOff: Set<RuleCategory> = [],
+        captureMicrophone: Bool = false,
+        captureSystemAudio: Bool = false,
         systemInputGainDb: Double = 0,
         micInputGainDb: Double = 0,
         autoGainEnabled: Bool = false,
         suppressMicDuringSystemAudio: Bool = false,
         scenario: CaptureScenario = .video,
         primaryLineOnTop: PrimaryLine = .original,
-        historyLineCount: Int = 1,
+        overlayHistoryCount: Int = 2,
         interimStyle: InterimStyle = .markedWithCaret,
         overlayOpacity: Double = 0.66,
         overlayFontSize: Double = 16,
@@ -297,7 +287,6 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         self.diarizationEnabled = diarizationEnabled
         self.diarizationSensitivity = diarizationSensitivity
         self.transcriptCorrectionEnabled = transcriptCorrectionEnabled
-        self.keepAcousticContext = keepAcousticContext
         self.promptHotkeyEnabled = promptHotkeyEnabled
         self.promptDictationLanguage = promptDictationLanguage
         self.promptDictationEngine = promptDictationEngine
@@ -309,13 +298,15 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         self.promptSymbolMode = promptSymbolMode
         self.promptLayout = promptLayout
         self.promptRuleCategoriesOff = promptRuleCategoriesOff
+        self.captureMicrophone = captureMicrophone
+        self.captureSystemAudio = captureSystemAudio
         self.systemInputGainDb = CaptionSettings.clampGain(systemInputGainDb)
         self.micInputGainDb = CaptionSettings.clampGain(micInputGainDb)
         self.autoGainEnabled = autoGainEnabled
         self.suppressMicDuringSystemAudio = suppressMicDuringSystemAudio
         self.scenario = scenario
         self.primaryLineOnTop = primaryLineOnTop
-        self.historyLineCount = max(0, min(2, historyLineCount))
+        self.overlayHistoryCount = max(0, min(2, overlayHistoryCount))
         self.interimStyle = interimStyle
         self.overlayOpacity = overlayOpacity
         self.overlayFontSize = overlayFontSize
@@ -345,7 +336,6 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         diarizationEnabled = try c.decodeIfPresent(Bool.self, forKey: .diarizationEnabled) ?? d.diarizationEnabled
         diarizationSensitivity = Self.lenient(DiarizationSensitivity.self, c, .diarizationSensitivity, default: d.diarizationSensitivity)
         transcriptCorrectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .transcriptCorrectionEnabled) ?? d.transcriptCorrectionEnabled
-        keepAcousticContext = try c.decodeIfPresent(Bool.self, forKey: .keepAcousticContext) ?? d.keepAcousticContext
         promptHotkeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .promptHotkeyEnabled) ?? d.promptHotkeyEnabled
         // `zh-CN` is a value from the builds where the dictation picker stored
         // Nemotron's *model* tag instead of the language the user chose. Both
@@ -372,13 +362,15 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
                 .compactMap(RuleCategory.init(rawValue:))
                 ?? Array(d.promptRuleCategoriesOff)
         )
+        captureMicrophone = try c.decodeIfPresent(Bool.self, forKey: .captureMicrophone) ?? d.captureMicrophone
+        captureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? d.captureSystemAudio
         systemInputGainDb = CaptionSettings.clampGain(try c.decodeIfPresent(Double.self, forKey: .systemInputGainDb) ?? d.systemInputGainDb)
         micInputGainDb = CaptionSettings.clampGain(try c.decodeIfPresent(Double.self, forKey: .micInputGainDb) ?? d.micInputGainDb)
         autoGainEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoGainEnabled) ?? d.autoGainEnabled
         suppressMicDuringSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .suppressMicDuringSystemAudio) ?? false
         scenario = Self.lenient(CaptureScenario.self, c, .scenario, default: d.scenario)
         primaryLineOnTop = Self.lenient(PrimaryLine.self, c, .primaryLineOnTop, default: d.primaryLineOnTop)
-        historyLineCount = max(0, min(2, try c.decodeIfPresent(Int.self, forKey: .historyLineCount) ?? d.historyLineCount))
+        overlayHistoryCount = max(0, min(2, try c.decodeIfPresent(Int.self, forKey: .overlayHistoryCount) ?? d.overlayHistoryCount))
         interimStyle = Self.lenient(InterimStyle.self, c, .interimStyle, default: d.interimStyle)
         overlayOpacity = try c.decodeIfPresent(Double.self, forKey: .overlayOpacity) ?? d.overlayOpacity
         overlayFontSize = try c.decodeIfPresent(Double.self, forKey: .overlayFontSize) ?? d.overlayFontSize
@@ -386,16 +378,15 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         autoCloseOverlayOnStop = try c.decodeIfPresent(Bool.self, forKey: .autoCloseOverlayOnStop) ?? d.autoCloseOverlayOnStop
     }
 
-
     /// Decode a string-backed enum, falling back rather than failing.
     ///
     /// `decodeIfPresent` returns nil for an *absent* key but **throws** for a
     /// present one whose value no longer matches a case — and a throw here fails
     /// the whole `CaptionSettings` decode, resetting every setting the user has.
-    /// That is exactly the outcome this initializer's tolerance was written to
-    /// prevent, and it was one renamed case or one downgraded build away the
-    /// whole time. Absent and unrecognised are the same situation: use the
-    /// default for that one field and keep the rest.
+    /// A renamed case or a downgraded build is enough for that. Absent and
+    /// unrecognised are the same situation: use the default for that one field and
+    /// keep the rest.
+    ///
     /// Generic over the key type rather than naming `CodingKeys`: this type's
     /// keys are synthesized, and a static member that names them in its signature
     /// blocks the compiler from inferring them at all.
@@ -408,8 +399,7 @@ public struct CaptionSettings: Codable, Sendable, Equatable {
         // Decoded through the type rather than through `init(rawValue:)`. A type
         // may migrate a retired case in its own `init(from:)` — `PromptSymbolMode`
         // maps the removed `expandInline` onto `off` — and going straight to the
-        // raw value skipped that, silently moving those users to the app default
-        // instead. Unknown values still throw and still land on `fallback`.
+        // raw value would skip that.
         // `try?` flattens the double optional, so a key that is absent and a key
         // that holds an unknown value both land on `fallback`.
         guard let decoded = try? container.decodeIfPresent(T.self, forKey: key) else {

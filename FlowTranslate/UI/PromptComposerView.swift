@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 import FlowTranslateCore
 
@@ -12,7 +13,8 @@ struct PromptComposerView: View {
     @ObservedObject var vm: CaptureViewModel
     @ObservedObject var composer: PromptComposerViewModel
     @State private var showRulebook = false
-    @State private var installMessage: String?
+    @State private var installMessage: StatusLine?
+    private static let log = Logger(subsystem: "dev.flowtranslate.app", category: "prompt")
     /// The three dictation languages, with the built-in engine's per-language
     /// "already downloaded" flags filled in once it has been asked. Seeded with
     /// the plain list so the picker is never momentarily empty.
@@ -25,31 +27,20 @@ struct PromptComposerView: View {
     /// row count changing under the user for no visible reason.
     private var dictationLanguageNote: String {
         DictationEngineFactory.resolved(vm.settings) == .appleSpeech
-            ? "Mac 內建辨識器（單一語言，無混說）· ⬇ = 系統語言資產尚未下載"
-            : "Nemotron · 混說 uses the multilingual weights"
+            ? "Mac 內建辨識器，一次一種語言；⬇ 尚未下載。\nBuilt-in recognizer, one language at a time. ⬇ not downloaded yet."
+            : "Nemotron；混說使用多語模型。\nNemotron. Mixed uses the multilingual model."
     }
 
-    /// Ask the engine which languages it offers, and keep the stored choice valid.
+    /// The stored language, or what runs instead when this engine does not offer it.
+    /// Shown, never saved: only the user's own pick may change the setting.
+    private var shownDictationLanguage: String {
+        let stored = vm.settings.promptDictationLanguage
+        return dictationLanguages.contains { $0.code == stored }
+            ? stored : PromptDictation.language(for: vm.settings)
+    }
+
     private func refreshDictationLanguages() async {
-        let languages = await DictationEngineFactory.availableLanguages(for: vm.settings)
-        dictationLanguages = languages
-        guard !languages.contains(where: { $0.code == vm.settings.promptDictationLanguage })
-        else { return }
-        // A Picker whose selection matches no tag renders blank and cannot be
-        // changed back, so a value the current engine does not offer has to land
-        // somewhere. Two ways to get here: a `zh-CN` from the builds where the
-        // engines had separate code sets, and a `混說` carried to the built-in
-        // recognizer, which has no such mode.
-        //
-        // Prefer 混說 when it is on offer — it is the app's default and the one
-        // choice that is right for any speaker. Otherwise take the first language
-        // the recognizer already has installed, because a language it would have
-        // to download first is a worse guess than one the user has set up.
-        if languages.contains(where: { $0.code == "auto" }) {
-            vm.settings.promptDictationLanguage = "auto"
-        } else if let ready = languages.first(where: \.installed) ?? languages.first {
-            vm.settings.promptDictationLanguage = ready.code
-        }
+        dictationLanguages = await DictationEngineFactory.availableLanguages(for: vm.settings)
     }
 
     /// Editor on the left, inspector on the right.
@@ -59,7 +50,7 @@ struct PromptComposerView: View {
     /// the left column is the *work* — write a request, act on it, read the
     /// result — and it takes all the height, because the two things in it that
     /// vary are the two that need it. The right column is *configuration*, at a
-    /// fixed width, and it no longer contributes to the page height at all.
+    /// fixed width, and it does not contribute to the page height at all.
     ///
     /// Neither column scrolls as a whole. The request box and the prompt preview
     /// scroll inside themselves; the inspector scrolls inside itself when the
@@ -90,7 +81,6 @@ struct PromptComposerView: View {
                 set: { composer.rulebook = $0 }
             ))
         }
-        .task { if !AppEnvironment.isUIFixture { await refreshDictationLanguages() } }
         .task(id: vm.settings.promptDictationEngine) { if !AppEnvironment.isUIFixture { await refreshDictationLanguages() } }
     }
 
@@ -122,12 +112,12 @@ struct PromptComposerView: View {
     /// appear that does not depend on there being one. Wrapping rather than
     /// truncating: a file path is the whole content of this message, and the
     /// middle of a path is exactly the part you need.
-    private func messageRow(_ message: String) -> some View {
-        Text(message)
+    private func messageRow(_ message: StatusLine) -> some View {
+        Text(message.text)
             .font(.caption)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
-            .foregroundStyle(CaptionTheme.Palette.inkSecondary)
+            .foregroundStyle(message.color)
     }
 
     // MARK: - Inspector column
@@ -148,11 +138,6 @@ struct PromptComposerView: View {
     }
 
     // MARK: - Input
-
-    /// What the request box shrinks to once there is a compiled prompt to read.
-    /// Roughly six lines at 13 pt — enough to see a whole spoken request without
-    /// scrolling, and small enough to leave the preview the rest of the page.
-    private static let settledInputHeight: CGFloat = 130
 
     private var inputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -181,7 +166,7 @@ struct PromptComposerView: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(CaptionTheme.Palette.surface))
             .overlay(alignment: .topLeading) {
                 if composer.inputText.isEmpty {
-                    Text("Speak or type what you want Claude Code or Codex to do.")
+                    Text("說出或輸入你要 Claude Code 或 Codex 做的事\nSpeak or type what you want Claude Code or Codex to do")
                         .font(.system(size: 12))
                         .foregroundStyle(CaptionTheme.Palette.inkTertiary)
                         .padding(.horizontal, 13)
@@ -203,16 +188,13 @@ struct PromptComposerView: View {
 
     /// Label above control, one setting per row.
     ///
-    /// A `Grid` with the label beside the control was right at full width and is
-    /// wrong at 300 pt: the trailing-aligned label column ate a third of the row
-    /// and left the segmented controls squeezed, and the explanations under them
-    /// wrapped to four lines. Stacking puts every control and every label on the
-    /// same left edge, which is also the alignment the buttons in the left column
-    /// use, so nothing on the page starts at a different x.
+    /// At 300 pt a label column beside the controls would take a third of the row.
+    /// Stacking puts every control and every label on the same left edge, which is
+    /// also the alignment the buttons in the left column use.
     private var settingsGroup: some View {
         VStack(alignment: .leading, spacing: 14) {
             setting("目標代理 Agent",
-                    help: "Claude 輸出 XML 標籤，Codex 輸出 Markdown — 各自官方文件建議的寫法") {
+                    help: "Claude 用 XML 標籤，Codex 用 Markdown · XML tags for Claude, Markdown for Codex") {
                 Picker("", selection: Binding(
                     get: { vm.settings.promptLayout },
                     set: { vm.settings.promptLayout = $0 }
@@ -222,11 +204,9 @@ struct PromptComposerView: View {
                 .pickerStyle(.segmented).labelsHidden()
             }
 
-            // The two languages are different questions and were adjacent and
-            // unlabelled, which read as one setting duplicated. This one is what
-            // the prompt comes out in; the next is what you speak.
+            // This one is what the prompt comes out in; the next is what you speak.
             setting("輸出語言 Output",
-                    help: "編譯出來的 prompt 用哪個語言。英文可套用全部壓縮技術；繁中只套用安全技術") {
+                    help: "提示詞的語言，英文較短 The language of the prompt. English is shorter.") {
                 Picker("", selection: Binding(
                     get: { vm.settings.promptOutputLanguage },
                     set: { vm.settings.promptOutputLanguage = $0 }
@@ -236,20 +216,17 @@ struct PromptComposerView: View {
                 .pickerStyle(.segmented).labelsHidden()
             }
 
-            // The same three rows for both engines — the two languages this app
-            // is written for, plus mixed speech. See
-            // `DictationEngineFactory.availableLanguages` for why the built-in
-            // recognizer's much longer locale list is deliberately not offered
-            // here. Only the ⬇ markers are refreshed when the engine changes.
+            // The two languages this app is written for, plus mixed speech where the
+            // engine can do it. See `DictationEngineFactory.availableLanguages` for
+            // why the built-in recognizer's much longer locale list is not offered.
             setting("口述語言 Dictation", note: dictationLanguageNote) {
                 Picker("", selection: Binding(
-                    get: { vm.settings.promptDictationLanguage },
+                    get: { shownDictationLanguage },
                     set: { vm.settings.promptDictationLanguage = $0 }
                 )) {
                     ForEach(dictationLanguages) { language in
-                        // The tick says the assets are already on disk. Without it
-                        // the first dictation in a new language is an unexplained
-                        // wait while the system fetches them.
+                        // Without the ⬇ the first dictation in a new language is an
+                        // unexplained wait while the system fetches its files.
                         Text(language.installed ? language.displayName
                                                 : "\(language.displayName) ⬇")
                             .tag(language.code)
@@ -287,7 +264,7 @@ struct PromptComposerView: View {
                 .labelsHidden()
                 if vm.settings.promptSymbolMode.requiresSyncedRulebook,
                    vm.settings.promptTargetProjectPath == nil {
-                    warning("尚未選擇專案，此模式會退回完整寫出規則。選好資料夾並同步後才會用符號。")
+                    warning("還沒選專案，先寫出完整句子。選資料夾並同步後才用符號。\nNo project yet, so rules are written out. Choose a folder and sync to use symbols.")
                 }
             }
 
@@ -320,7 +297,7 @@ struct PromptComposerView: View {
                 .disabled(vm.settings.promptTargetProjectPath == nil)
                 .help(vm.settings.promptTargetProjectPath == nil
                     ? "請先選擇專案資料夾 Choose a project folder first"
-                    : "把規則寫進專案，讓 Claude 每個 session 都讀得到。")
+                    : "把規則寫進專案，每個 session 都會讀取 Writes the rules into the project for every session")
 
                 Button {
                     showRulebook = true
@@ -340,8 +317,7 @@ struct PromptComposerView: View {
     /// One labelled setting: title, control(s), and an optional explanation.
     ///
     /// A single builder so every row has the same label style, the same spacing
-    /// and the same left edge — the thing six hand-rolled `GridRow`s kept
-    /// drifting away from.
+    /// and the same left edge.
     @ViewBuilder
     private func setting<Content: View>(
         _ title: String,
@@ -408,9 +384,7 @@ struct PromptComposerView: View {
 
     /// One primary action, the rest secondary.
     ///
-    /// Every label reads `中文 English`, the same rule the rest of the app
-    /// follows — the row previously mixed bilingual labels with Chinese-only
-    /// ones, so it read as two features bolted together.
+    /// Every label reads `中文 English`, the same rule the rest of the app follows.
     private var actionRow: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) { editorActionButtons; Spacer(); dictationToggle }
@@ -428,21 +402,17 @@ struct PromptComposerView: View {
 
     @ViewBuilder private var editorActionButtons: some View {
             Button {
-                Task {
-                    if composer.phase == .listening || composer.phase == .warming {
-                        await composer.stopDictation()
-                    } else {
-                        await composer.startDictation()
-                    }
+                if composer.phase == .listening || composer.phase == .warming {
+                    composer.stopDictation()
+                } else {
+                    composer.startDictation()
                 }
             } label: {
                 Label(recordLabel, systemImage: recordIcon).frame(minWidth: 74)
             }
             // Enabled only when it does something: idle and able to record, or
-            // already listening so the click stops it. The old condition left it
-            // live during compile and tidy, where the click is inert — and
-            // `.finishing` belongs on the inert side too, since the drain is
-            // already committed.
+            // already listening so the click stops it. `.finishing` is inert, since
+            // the drain is already committed.
             .disabled(AppEnvironment.isUIFixture || (!composer.canRecord && composer.phase != .listening
                       && composer.phase != .warming))
 
@@ -463,17 +433,28 @@ struct PromptComposerView: View {
             } label: {
                 Label("整理 Tidy", systemImage: "text.badge.checkmark")
             }
-            .help("Fixes typos, mangled terms and punctuation, and re-splits sentences — for typed input as well as dictated")
+            .help("修正錯字、用詞、標點與斷句，打字的內容也可以 Fixes typos, terms, punctuation and sentence breaks, in typed text too")
             // Tidy is a model pass over the passage, so it waits on the same
             // download Compile does.
             .disabled(!composer.canCompile || isModelDownloading || AppEnvironment.isUIFixture)
 
-            Button {
-                composer.clear()
-            } label: {
-                Label("清除 Clear", systemImage: "trash")
+            if composer.isWaiting {
+                Button {
+                    composer.cancelWork()
+                } label: {
+                    Label(composer.phase == .cancelling ? "取消中 Cancelling…" : "取消 Cancel",
+                          systemImage: "xmark.circle")
+                }
+                .help("停止等待，內容會保留 Stops the wait and keeps your text")
+                .disabled(composer.phase == .cancelling)
+            } else {
+                Button {
+                    composer.clear()
+                } label: {
+                    Label("清除 Clear", systemImage: "trash")
+                }
+                .disabled(composer.inputText.isEmpty && composer.artifact == nil)
             }
-            .disabled(composer.inputText.isEmpty && composer.artifact == nil)
 
     }
 
@@ -485,8 +466,8 @@ struct PromptComposerView: View {
                     get: { vm.settings.promptHotkeyEnabled },
                     set: { vm.setDictationHotkey($0) }
                 ),
-                help: "在任何 app 按 ⌃⌥Space 口述，結果直接插入游標位置（插入 "
-                    + "\(vm.settings.promptQuickInsertMode.displayName)）。"
+                help: "在任何 App 口述，結果輸入到游標處 Dictate in any app, typed at the cursor: "
+                    + vm.settings.promptQuickInsertMode.displayName
             )
             .disabled(AppEnvironment.isUIFixture)
     }
@@ -504,9 +485,8 @@ struct PromptComposerView: View {
         if let artifact = composer.artifact, !artifact.unresolvedSymbols.isEmpty {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "info.circle").font(.system(size: 11))
-                Text("\(artifact.unresolvedSymbols.joined(separator: ", ")) could be shortened "
-                    + "to symbols, but this project has not defined them yet. Sync the rulebook "
-                    + "to enable it.")
+                Text("同步規則本後可以縮寫成符號：\nAfter a sync, these become short symbols: "
+                    + artifact.unresolvedSymbols.joined(separator: ", "))
                     .font(.caption2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
@@ -528,7 +508,7 @@ struct PromptComposerView: View {
         // idle, because it is the half-second between the click and the tidy and
         // an unlabelled gap there reads as the button not having worked.
         case .finishing: return "收尾中 Finishing…"
-        case let .tidying(fraction): return "整理中 \(Int(fraction * 100))%"
+        case let .tidying(fraction): return "整理中 Tidying \(Int(fraction * 100))%"
         default: return "口述 Dictate"
         }
     }
@@ -539,7 +519,7 @@ struct PromptComposerView: View {
 
     private var compileLabel: String {
         if case let .compiling(tokens) = composer.phase {
-            return tokens > 0 ? "編譯中 \(tokens)" : "編譯中…"
+            return tokens > 0 ? "編譯中 Compiling \(tokens)" : "編譯中 Compiling…"
         }
         // Says what the press will actually do. The first compile after opening
         // the app also loads ~2.3 GB into memory, which is several seconds of
@@ -557,10 +537,10 @@ struct PromptComposerView: View {
     private var modelStateHelp: String {
         switch vm.promptModelState {
         case .loaded: return "模型已在記憶體中 Model is resident"
-        case .onDisk: return "第一次編譯會先把模型載入記憶體（數秒）"
+        case .onDisk: return "第一次編譯會先載入模型，需要幾秒 The first compile loads the model, which takes seconds"
         case let .downloading(fraction):
             let pct = fraction.map { " \(Int($0 * 100))%" } ?? ""
-            return "正在下載模型\(pct) Downloading the model — 編譯會在下載完成後才可用"
+            return "下載模型中，完成後才能編譯 Downloading the model, then you can compile\(pct)"
         case let .unavailable(reason): return reason
         }
     }
@@ -594,8 +574,7 @@ struct PromptComposerView: View {
                 // session start, so this is a standing tax on every
                 // conversation in the project — folding it into the per-prompt
                 // saving would misrepresent both numbers.
-                Text("規則本 ≈\(composer.rulebookTokenCost) tokens × 每個 session"
-                    + "（\(composer.rulebookLineCount) 行）")
+                Text("規則本 Rulebook ≈\(composer.rulebookTokenCost) tokens／session（\(composer.rulebookLineCount) 行 lines）")
                     .font(.caption)
                     .foregroundStyle(composer.rulebookIsOversized
                         ? CaptionTheme.Palette.pin : CaptionTheme.Palette.inkTertiary)
@@ -637,10 +616,9 @@ struct PromptComposerView: View {
 
     private func findingRow(_ finding: LintFinding) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: finding.isAutoFixable ? "wrench.adjustable" : "info.circle")
+            Image(systemName: "info.circle")
                 .font(.system(size: 11))
-                .foregroundStyle(finding.isAutoFixable
-                    ? CaptionTheme.Palette.accentSystem : CaptionTheme.Palette.inkTertiary)
+                .foregroundStyle(CaptionTheme.Palette.inkTertiary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(finding.message).font(.system(size: 11))
                     .foregroundStyle(CaptionTheme.Palette.inkPrimary)
@@ -651,9 +629,6 @@ struct PromptComposerView: View {
                 }
             }
             Spacer()
-            if finding.isAutoFixable {
-                Button("套用 Apply") { composer.apply(finding) }.font(.caption2)
-            }
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(CaptionTheme.Palette.surface))
@@ -705,8 +680,8 @@ struct PromptComposerView: View {
             // persistent state: a skill and a slash command are two things to do
             // with one compiled prompt.
             Menu {
-                Button("Skill — .claude/skills") { install(as: .skill) }
-                Button("Slash command — .claude/commands") { install(as: .command) }
+                Button("技能 Skill — .claude/skills") { install(as: .skill) }
+                Button("斜線指令 Slash command — .claude/commands") { install(as: .command) }
             } label: {
                 Label("安裝 Install", systemImage: "folder.badge.plus")
             }
@@ -714,8 +689,6 @@ struct PromptComposerView: View {
             .fixedSize()
 
             Spacer()
-
-
         }
         .font(.system(size: 12))
         .lineLimit(1)
@@ -732,8 +705,13 @@ struct PromptComposerView: View {
             try artifact.content.write(to: url, atomically: true, encoding: .utf8)
             installMessage = "已儲存 Saved to \(url.lastPathComponent)"
         } catch {
-            installMessage = "儲存失敗 Save failed: \(error.localizedDescription)"
+            installMessage = failed("儲存失敗，請換一個位置再試 Not saved. Try another folder.", error)
         }
+    }
+
+    private func failed(_ message: String, _ error: Error) -> StatusLine {
+        Self.log.error("file write failed: \(String(reflecting: error), privacy: .public)")
+        return .problem(message)
     }
 
     /// Render the current IR for one installable surface and write it.
@@ -745,11 +723,11 @@ struct PromptComposerView: View {
         // Both of these say why they refused: a silent `return` makes Install
         // look broken when there is no folder chosen, or nothing compiled yet.
         guard let root = resolveProjectRoot() else {
-            installMessage = "請先選擇專案資料夾 Choose a project folder first"
+            installMessage = .problem("請先選擇專案資料夾 Choose a project folder first")
             return
         }
         guard let artifact = composer.artifact(as: kind) else {
-            installMessage = "請先按「編譯」 Compile something first"
+            installMessage = .problem("請先按「編譯」 Compile something first")
             return
         }
         do {
@@ -760,13 +738,13 @@ struct PromptComposerView: View {
             composer.invalidateSyncedSymbols()
             composer.render()
         } catch {
-            installMessage = "寫入失敗 Install failed: \(error.localizedDescription)"
+            installMessage = failed("寫入失敗，請檢查專案資料夾 Not installed. Check the project folder.", error)
         }
     }
 
     private func syncRulebook() {
         guard let root = resolveProjectRoot() else {
-            installMessage = "請先選擇專案資料夾 Choose a project folder first"
+            installMessage = .problem("請先選擇專案資料夾 Choose a project folder first")
             return
         }
         do {
@@ -780,43 +758,33 @@ struct PromptComposerView: View {
             // Only the selected categories are installed: the file loads at every
             // session start, so a category this project never uses is a standing
             // cost on every conversation in it.
-            let report = try PromptArtifactWriter.syncRules(
+            let written = try PromptArtifactWriter.syncRules(
                 composer.activeRulebook,
                 language: vm.settings.promptOutputLanguage,
                 backends: [vm.settings.promptLayout.backend],
-                toProjectAt: root,
-                // One agent selected, one file written. Bridging two ecosystems
-                // is a deliberate decision, not a side effect of syncing.
-                createClaudeBridge: false
+                toProjectAt: root
             )
-            installMessage = "已寫入 Wrote → " + report.written
-                .map { root + "/" + $0 }.joined(separator: " · ")
+            var done = "已寫入 Wrote → " + written.map { root + "/" + $0 }.joined(separator: " · ")
             // Syncing exists to make bare symbols honest, so it selects them.
-            // Leaving the mode alone meant the button's whole purpose was
-            // achieved and nothing about the output changed — the user had to
-            // know to go and flip a second control to collect the benefit.
             //
             // Only from a mode that was already asking for symbols or was the
             // default; someone who deliberately chose to keep their own wording
             // has said something, and a sync is not a reason to overrule it.
             if vm.settings.promptSymbolMode == .symbolsWithLegend {
                 vm.settings.promptSymbolMode = .symbolsAssumeRulebook
-                installMessage? += " · 已切換為純符號 Switched to symbols"
+                done += " · 已切換為純符號 Switched to symbols"
             }
+            installMessage = "\(done)"
             // Invalidate BEFORE re-rendering. The cached symbol set is what
             // decides whether bare symbols are safe, and the sync just changed
-            // the answer — rendering against the stale cache kept downgrading to
-            // the legend mode forever, defeating the cheapest mode and
-            // contradicting the comment on the next line.
+            // the answer.
             composer.invalidateSyncedSymbols()
             // Re-render: with the rules on disk, bare symbols become safe.
             composer.render()
         } catch {
-            installMessage = "同步失敗 Sync failed: \(error.localizedDescription)"
+            installMessage = failed("同步失敗，請檢查專案資料夾 Not synced. Check the project folder.", error)
         }
     }
-
-
 
     /// Use the remembered project folder, asking for one the first time.
     private func resolveProjectRoot() -> String? {
@@ -827,9 +795,9 @@ struct PromptComposerView: View {
     }
 
     private var statusRow: some View {
-        Text(composer.statusMessage)
+        Text(composer.statusMessage.text)
             .font(.caption)
-            .foregroundStyle(CaptionTheme.Palette.pin)
+            .foregroundStyle(composer.statusMessage.color)
     }
 }
 

@@ -31,8 +31,8 @@ struct PermissionsIndicator: View {
             ForEach(Self.panes, id: \.tccService) { pane in
                 row(pane)
             }
-            Text("需要時會自動詢問你 —— 開啟麥克風或系統音訊、或打開口述快捷鍵開關時。"
-                + "除了麥克風之外，授權後都要重新啟動 App 才會生效：macOS 在程式啟動時就決定了這些權限。")
+            Text("打開需要權限的開關時才會詢問。除了麥克風，授權後都要重新啟動 App。\n"
+                + "You are asked when you turn on a switch that needs it. Except for the microphone, relaunch afterwards.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if !resetThisLaunch.isEmpty {
@@ -65,7 +65,7 @@ struct PermissionsIndicator: View {
                     .foregroundStyle(state.tint)
             }
             Text(state == .reset
-                 ? "已重設 —— 重新啟動後，下次用到時會再問你一次。\(pane.purpose)"
+                 ? "已重設，重新啟動後會再詢問。\nReset. You will be asked again after a relaunch."
                  : pane.purpose)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -98,9 +98,9 @@ struct PermissionsIndicator: View {
 
         var label: String {
             switch self {
-            case .granted: return "已授權"
-            case .missing: return "未授權"
-            case .reset: return "已重設"
+            case .granted: return "已授權 Allowed"
+            case .missing: return "未授權 Not allowed"
+            case .reset: return "已重設 Reset"
             }
         }
 

@@ -119,13 +119,13 @@ public enum PromptIRParser {
         // to compile — and a request that both asks and instructs is common
         // enough that collapsing it either way loses half of what was said.
         let questions = sentences.filter(QuestionDetector.isQuestion)
-        let work = sentences.filter { !QuestionDetector.isQuestion($0) }
+        let work = sentences.filter(QuestionDetector.asksForWork)
         guard !questions.isEmpty else {
             return PromptIR(goal: goal, context: PromptIR.normalize(rest))
         }
         return PromptIR(
             goal: work.first ?? "",
-            question: questions.joined(separator: " "),
+            question: questions.reduce("", SentenceSplitter.join),
             context: PromptIR.normalize(Array(work.dropFirst()))
         )
     }
@@ -143,12 +143,10 @@ public enum PromptIRParser {
     /// filled `goal`: that pairing is a request which asks and instructs, which
     /// is what the two fields exist to represent.
     ///
-    /// **Per sentence, not per request.** The first version assigned the entire
-    /// request to `question` and blanked `goal`, because `isQuestion` had said
-    /// yes to the request as a whole. But it says yes to "為何字幕會跳動？順便把
-    /// finalize 修好" on the strength of its first clause, so the instruction in
-    /// the second was relabelled as part of the question and the work was lost.
-    /// Splitting first keeps each half where it belongs.
+    /// **Per sentence, not per request.** `isQuestion` says yes to "為何字幕會跳動？
+    /// 順便把 finalize 修好" on the strength of its first clause, and relabelling the
+    /// whole request would lose the instruction in the second. Splitting first keeps
+    /// each half where it belongs.
     public static func classifying(_ ir: PromptIR, from request: String) -> PromptIR {
         guard !ir.asksAQuestion else { return ir }
         let sentences = SentenceSplitter.split(request).filter { !$0.isEmpty }
@@ -167,11 +165,11 @@ public enum PromptIRParser {
         }
 
         var result = ir
-        result.question = asked.joined(separator: " ")
+        result.question = asked.reduce("", SentenceSplitter.join)
         // Blank the goal only when *nothing* in the request asked for work.
         // Otherwise the model's imperative describes the part that did, and is a
         // better record of it than the raw sentence would be.
-        if asked.count == sentences.count { result.goal = "" }
+        if !sentences.contains(where: QuestionDetector.asksForWork) { result.goal = "" }
         return result
     }
 

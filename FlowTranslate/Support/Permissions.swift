@@ -31,9 +31,9 @@ public enum PermissionPane: Sendable {
     /// What breaks without it, in one line.
     public var purpose: String {
         switch self {
-        case .microphone: return "聽你的聲音，字幕與口述都需要。"
-        case .screenRecording: return "擷取系統聲音（會議另一端、影片）。"
-        case .accessibility: return "把口述結果直接打進游標位置。"
+        case .microphone: return "聽你的聲音，字幕與口述都需要。\nHears your voice, for captions and dictation."
+        case .screenRecording: return "擷取系統聲：會議的另一端、影片。\nCaptures system audio: the other side of a call, or a video."
+        case .accessibility: return "把口述結果輸入到游標處。\nTypes dictated text at the cursor."
         }
     }
 
@@ -57,7 +57,6 @@ public enum PermissionPane: Sendable {
 
     /// Take the user there. False when System Settings refused the URL, which is
     /// the caller's cue to print the path to click by hand.
-    ///
     @discardableResult
     public func open() -> Bool {
         switch self {
@@ -179,13 +178,14 @@ public enum Permissions {
     }
 
     /// What to tell the user when system audio still cannot start.
-    @MainActor
-    public static var screenRecordingHint: String {
-        didPromptScreenRecording
-            ? "Granted but still failing? Relaunch — a grant made while the app is running is "
-                + "not visible to it. If a relaunch does not help, use Settings → Reset permissions."
-            : "System audio needs Screen Recording: System Settings → Privacy & Security → "
-                + "Screen Recording."
+    /// - Parameter askedBefore: whether an earlier attempt in this launch already
+    ///   asked. The advice only changes then: a grant needs a relaunch to count.
+    public static func screenRecordingHint(askedBefore: Bool) -> String {
+        askedBefore
+            ? "已經允許卻還是無法使用？請重新啟動 App；仍無效時用 設定 → 重設權限 "
+                + "Already allowed? Relaunch. If that does not help, use Settings → Reset permissions."
+            : "系統聲需要「螢幕錄製」權限：開啟後請重新啟動 App "
+                + "System audio needs Screen Recording. Turn it on, then relaunch."
     }
 
     /// Open System Settings → Privacy & Security → Screen Recording.
@@ -211,7 +211,7 @@ public enum Permissions {
     }
 
     /// Whether this launch has already shown the Accessibility prompt.
-    @MainActor public private(set) static var didPromptAccessibility = false
+    @MainActor private static var didPromptAccessibility = false
 
     /// Ask for Accessibility **at most once per launch**.
     ///
@@ -231,21 +231,6 @@ public enum Permissions {
         guard !didPromptAccessibility else { return false }
         didPromptAccessibility = true
         return requestAccessibility()
-    }
-
-    /// What to tell the user when Accessibility is still not granted.
-    ///
-    /// Different advice before and after the prompt has been shown: the first
-    /// time the dialog does the work, and after that the answer is a relaunch,
-    /// because a grant the running process cannot see is indistinguishable from
-    /// no grant at all.
-    @MainActor
-    public static var accessibilityHint: String {
-        didPromptAccessibility
-            ? "Enable Accessibility in System Settings, then relaunch — a grant made while the "
-                + "app is running is not visible to it."
-            : "Typing at the cursor needs Accessibility: System Settings → Privacy & Security "
-                + "→ Accessibility."
     }
 
     /// Open System Settings → Privacy & Security → Accessibility.
@@ -292,11 +277,11 @@ public enum Permissions {
         /// One line for the UI, naming what happened rather than grading it.
         public var summary: String {
             if failed.isEmpty {
-                return "Reset \(succeeded.joined(separator: ", ")) — relaunch to grant again."
+                return "已重設，重新啟動後再授權 Reset, relaunch to grant again: \(succeeded.joined(separator: ", "))"
             }
             let names = failed.map(\.service).joined(separator: ", ")
-            let done = succeeded.isEmpty ? "" : "Reset \(succeeded.joined(separator: ", ")). "
-            return "\(done)\(names) could not be reset: \(failed[0].reason)"
+            let done = succeeded.isEmpty ? "" : "已重設 Reset: \(succeeded.joined(separator: ", ")). "
+            return "\(done)無法重設 Could not reset \(names): \(failed[0].reason)"
         }
     }
 
@@ -359,13 +344,12 @@ public enum Permissions {
     ///
     /// A reset that deletes the TCC entry but leaves `didPrompt…` set makes the
     /// app describe a permission it has just un-asked as one it has already asked
-    /// for: `accessibilityHint` and `screenRecordingHint` keep the "granted but
-    /// still failing, relaunch" wording when the truth is now that nothing has
-    /// been asked at all.
+    /// for: `screenRecordingHint` gives the "already allowed, relaunch" wording when
+    /// the truth is now that nothing has been asked at all.
     ///
-    /// It does **not** make the three per-process permissions promptable again in
-    /// this launch — macOS resolves Accessibility, Screen Recording and Input
-    /// Monitoring when the process starts, so only a relaunch can do that. The
+    /// It does **not** make the per-process permissions promptable again in this
+    /// launch — macOS resolves Accessibility and Screen Recording when the process
+    /// starts, so only a relaunch can do that. The
     /// microphone is the exception: `AVCaptureDevice` re-reads TCC, so it really
     /// does prompt again straight away.
     @MainActor

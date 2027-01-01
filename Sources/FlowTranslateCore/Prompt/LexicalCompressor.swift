@@ -18,11 +18,11 @@ public enum CompressionLevel: String, Sendable, CaseIterable {
     case free
 }
 
-/// Which of the eleven techniques are switched on.
+/// Which of the nine techniques are switched on.
 ///
-/// Modelled on `shaminchokshi/less-tokens` (MIT), which enumerates the same
-/// eleven and — importantly — reaches the same conclusion about what must never
-/// be touched. The word lists below are adapted from it.
+/// Modelled on `shaminchokshi/less-tokens` (MIT), which — importantly — reaches the
+/// same conclusion about what must never be touched. The word lists below are
+/// adapted from it.
 public struct CompressionProfile: Sendable, Equatable {
     public var removeFillerPhrases: Bool
     public var applyAbbreviations: Bool
@@ -30,9 +30,6 @@ public struct CompressionProfile: Sendable, Equatable {
     public var removeFillerWords: Bool
     public var removeStopwords: Bool
     public var removeFunctionWords: Bool
-    /// Keep only content words (nouns/verbs/adjectives/numerals/wh/negations).
-    public var posKeepOnly: Bool
-    public var lemmatize: Bool
     public var shortenSynonyms: Bool
     /// Protect person/place/organization spans from pruning. Default on.
     public var preserveNamedEntities: Bool
@@ -45,8 +42,6 @@ public struct CompressionProfile: Sendable, Equatable {
         removeFillerWords: Bool = false,
         removeStopwords: Bool = false,
         removeFunctionWords: Bool = false,
-        posKeepOnly: Bool = false,
-        lemmatize: Bool = false,
         shortenSynonyms: Bool = false,
         preserveNamedEntities: Bool = true,
         normalizeWhitespace: Bool = true
@@ -57,33 +52,20 @@ public struct CompressionProfile: Sendable, Equatable {
         self.removeFillerWords = removeFillerWords
         self.removeStopwords = removeStopwords
         self.removeFunctionWords = removeFunctionWords
-        self.posKeepOnly = posKeepOnly
-        self.lemmatize = lemmatize
         self.shortenSynonyms = shortenSynonyms
         self.preserveNamedEntities = preserveNamedEntities
         self.normalizeWhitespace = normalizeWhitespace
     }
 
     /// **The profile.** Prunes articles and auxiliaries but keeps the sentence
-    /// readable, so a human can still review the prompt. Roughly −35%.
+    /// readable, so a human can still review the prompt. Saves roughly 15% of a plain
+    /// sentence and up to 40% of a wordy one.
     ///
-    /// The only one, now. There were three — conservative (−15%), this, and an
-    /// aggressive one — chosen by a segmented control in Settings. Neither
-    /// neighbour earned its place: conservative left tokens on the table for no
-    /// benefit a user could point at, and aggressive differed from this by
-    /// `lemmatize` alone, which is a few per cent for prose a human can no longer
-    /// comfortably review. A setting whose options are "slightly worse" and
-    /// "slightly riskier" is a decision handed to the user because the author did
-    /// not want to make it.
-    ///
-    /// `posKeepOnly` is deliberately not enabled, though pruning by
-    /// part-of-speech is the obvious next step. The analysis of LLMLingua-2's
-    /// behaviour in arXiv 2505.00019 found that the part-of-speech distribution
-    /// of the tokens it prunes closely follows the distribution of the original
-    /// text — the state of the art does not prune by grammatical category, and
-    /// building a profile around doing exactly that would be copying the
-    /// intuition the evidence contradicts. The technique stays implemented and
-    /// tested for anyone constructing a custom profile.
+    /// Not a setting: less pruning only costs tokens, and more is hard to review.
+    /// Lemmatizing would save a few per cent, in prose a human cannot comfortably
+    /// read. Pruning by part of speech is the obvious next step and the wrong one:
+    /// arXiv 2505.00019 found that what LLMLingua-2 prunes does not follow
+    /// grammatical category.
     public static let balanced = CompressionProfile(
         removeFillerPhrases: true, applyAbbreviations: true, applyContractions: true,
         removeFillerWords: true, removeStopwords: true, removeFunctionWords: true,
@@ -106,14 +88,13 @@ public struct CompressionProfile: Sendable, Equatable {
 
 /// Deterministic, training-free lexical compression.
 ///
-/// Eleven techniques, applied in a fixed order so a later stage never undoes an
-/// earlier one. No model, no network, no dependency: part-of-speech tagging,
-/// lemmatization and named-entity recognition come from Apple's
-/// `NaturalLanguage` framework rather than NLTK.
+/// Nine techniques, applied in a fixed order so a later stage never undoes an
+/// earlier one. No model, no network, no dependency: named-entity recognition
+/// comes from Apple's `NaturalLanguage` framework rather than NLTK.
 ///
 /// **English only for the pruning stages.** Measured on this machine, `NLTagger`
 /// returns `OtherWord` for every Chinese token and offers no lemma or name type,
-/// so techniques 5–10 cannot be applied safely to Chinese and are skipped rather
+/// so techniques 5–8 cannot be applied safely to Chinese and are skipped rather
 /// than guessed at. This is not a real limitation in practice: the compiled
 /// prompt defaults to English precisely because it is cheaper, so the pruning
 /// runs on the English IR. Chinese output gets the `careful` techniques only.
@@ -122,7 +103,7 @@ public enum LexicalCompressor {
     // MARK: - Protected vocabulary
     //
     // Removing any of these changes what was asked for. They survive every
-    // profile, including `aggressive`.
+    // profile.
 
     /// Dropping a negation inverts the instruction. "Do not run this" becoming
     /// "Do run this" is the single worst thing a compressor can do.
@@ -219,15 +200,16 @@ public enum LexicalCompressor {
 
     /// Common English stopwords minus everything protected. Kept explicit
     /// rather than pulled from a corpus so the set is auditable and stable.
+    ///
+    /// Words of direction, condition or quantity (`off`, `if`, `only`, `from`)
+    /// are absent on purpose: without them "Turn on X if Y" and "Turn off X if Y"
+    /// render the same.
     static let stopwords: Set<String> = [
         "i", "me", "my", "we", "our", "you", "your", "he", "him", "his", "she",
         "her", "it", "its", "they", "them", "their", "this", "that", "these",
-        "those", "and", "but", "or", "if", "because", "as", "until", "while",
-        "of", "at", "by", "for", "with", "about", "against", "between", "into",
-        "through", "during", "to", "from", "up", "down", "in", "out", "on",
-        "off", "over", "under", "again", "then", "once", "here", "there",
-        "all", "any", "both", "each", "few", "more", "most", "other", "some",
-        "such", "only", "own", "same", "so", "than", "too", "s", "t", "will",
+        "those", "and", "but", "as", "at", "by", "for", "with", "about", "into",
+        "through", "during", "here", "there", "some", "such", "own", "so", "too",
+        "s", "t", "will",
     ]
 
     /// Curated shorter equivalents.
@@ -282,13 +264,11 @@ public enum LexicalCompressor {
         if !taggingAvailable {
             effective.removeStopwords = false
             effective.removeFunctionWords = false
-            effective.posKeepOnly = false
-            effective.lemmatize = false
             effective.shortenSynonyms = false
         }
 
         let endedWithQuestion = text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
-        var result = text
+        var result = holdingLoneDots(text)
 
         // Order matters: multi-word transforms first, structural cleanup last,
         // so a later stage cannot undo an earlier one.
@@ -300,10 +280,9 @@ public enum LexicalCompressor {
         if effective.removeFillerWords { result = removeWords(result, fillerWords) }
         if effective.removeStopwords { result = prune(result, removing: stopwords, profile: effective) }
         if effective.removeFunctionWords { result = prune(result, removing: functionWords, profile: effective) }
-        if effective.posKeepOnly { result = keepContentWords(result, profile: effective) }
-        if effective.lemmatize { result = lemmatize(result, profile: effective) }
         if effective.shortenSynonyms { result = applyWordMap(result, synonyms, profile: effective) }
         if effective.normalizeWhitespace { result = normalize(result) }
+        result = releasingLoneDots(result)
 
         // Pruning can strip the question mark; a question that stops looking
         // like one reads as a command.
@@ -412,8 +391,7 @@ public enum LexicalCompressor {
         var result = text
         for (phrase, replacement) in map.sorted(by: { $0.key.count > $1.key.count }) {
             let pattern = "\\b\(NSRegularExpression.escapedPattern(for: phrase))\\b"
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
-            else { continue }
+            guard let regex = compiled(pattern, caseInsensitive: true) else { continue }
             let guarded = stranded.contains(phrase)
             // Rewrite back-to-front so earlier ranges stay valid, and carry the
             // original's capitalization across: "Do not" → "Don't", not "don't".
@@ -465,35 +443,7 @@ public enum LexicalCompressor {
         }
     }
 
-    // MARK: - 7. Content words only
-
-    static func keepContentWords(_ text: String, profile: CompressionProfile) -> String {
-        let spans = protectedSpans(in: text, profile: profile)
-        let tags = lexicalClasses(in: text)
-        let keep: Set<NLTag> = [.noun, .verb, .adjective, .number, .adverb, .otherWord]
-
-        return rebuild(text) { token, range in
-            guard !isProtected(token) else { return token }
-            guard !spans.contains(where: { $0.overlaps(range) }) else { return token }
-            guard let tag = tags[range] else { return token }   // untagged: keep
-            return keep.contains(tag) ? token : nil
-        }
-    }
-
-    // MARK: - 8. Lemmatization
-
-    static func lemmatize(_ text: String, profile: CompressionProfile) -> String {
-        let spans = protectedSpans(in: text, profile: profile)
-        let lemmas = lemmaMap(in: text)
-        return rebuild(text) { token, range in
-            guard !isProtected(token) else { return token }
-            guard !spans.contains(where: { $0.overlaps(range) }) else { return token }
-            guard let lemma = lemmas[range], lemma.count < token.count else { return token }
-            return lemma
-        }
-    }
-
-    // MARK: - 9. Synonyms
+    // MARK: - 7. Synonyms
 
     static func applyWordMap(_ text: String, _ map: [String: String], profile: CompressionProfile) -> String {
         let spans = protectedSpans(in: text, profile: profile)
@@ -506,18 +456,13 @@ public enum LexicalCompressor {
         }
     }
 
-    // MARK: - 11. Normalization
+    // MARK: - 9. Normalization
 
     /// Whitespace and punctuation tidying, applied only outside code spans.
     ///
-    /// This ran unguarded and was the last stage, after every span-protected
-    /// technique — so the protection those stages provide was undone at the very
-    /// end. Measured: `../shared/config` → `./shared/config` (a different
-    /// directory), `std::string` → `std:string`, `0..<5` → `0.<5`. The
-    /// punctuation-collapsing and space-before-punctuation rules cannot tell a
-    /// doubled full stop from a range operator, and `normalizeWhitespace` is on
-    /// in every profile including `careful`, so this corrupted the sections that
-    /// are supposed to be safest.
+    /// The punctuation-collapsing and space-before-punctuation rules cannot tell a
+    /// doubled full stop from a range operator: unguarded, `../shared/config` becomes
+    /// `./shared/config` (a different directory) and `0..<5` becomes `0.<5`.
     static func normalize(_ text: String) -> String {
         // Earliest first, and where two spans start together the WIDER one wins.
         // Several patterns can match at the same offset — `0..<5` is matched
@@ -544,6 +489,22 @@ public enum LexicalCompressor {
         result = result.replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
         result = result.replacingOccurrences(of: " +\n", with: "\n", options: .regularExpression)
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A dot written on its own is an argument ("git add .", "cd .."), unless it only
+    /// follows a filler. A no-break space keeps it apart from a full stop that a
+    /// removed word leaves behind a space.
+    static func holdingLoneDots(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: loneDotGap, with: "\u{A0}", options: [.regularExpression, .caseInsensitive])
+    }
+
+    private static let loneDotGap = "(?<=\\S)(?<!\\b(?:"
+        + SpokenNoiseCleaner.englishFillers.joined(separator: "|") + "))(?<!["
+        + String(SpokenNoiseCleaner.chineseFillerCharacters) + "]) (?=\\.\\.?(?![\\w./-]))"
+
+    static func releasingLoneDots(_ text: String) -> String {
+        text.replacingOccurrences(of: " *\u{A0}\\.", with: " .", options: .regularExpression)
     }
 
     /// The punctuation rules, safe only on prose.
@@ -603,6 +564,7 @@ public enum LexicalCompressor {
         "`[^`]+`",                       // inline code
         "[\\w.@~-]*/[\\w./@~-]+",           // paths, URLs
         "\\b\\w+\\.[A-Za-z]\\w*\\b",             // file.ext, module.member
+        "(?<![\\w.)\\]])\\.[A-Za-z0-9][\\w.-]*",    // .env, .gitignore, .NET, .5
         "\\b[A-Z][A-Z0-9_]{2,}\\b",          // SYMBOLS, HTTP, API
         "\\b[a-z]+[A-Z]\\w*\\b",             // camelCase
         // PascalCase — every Swift type name. Requires an internal capital so
@@ -618,6 +580,7 @@ public enum LexicalCompressor {
         // `0..<5` became `0.<5` — and neither was matched by any pattern above.
         "\\b\\w+(?:::\\w+)+",                 // std::string, crate::mod::Item
         "\\d+\\s*\\.\\.[<.=]?\\s*\\d+",         // 0..<5, 0...5, 0..5
+        "\u{A0}\\.\\.(?!\\.)",                 // cd .., see holdingLoneDots
     ]
 
     static func codeSpans(in text: String) -> [Range<String.Index>] {
@@ -628,16 +591,28 @@ public enum LexicalCompressor {
         in text: String, matching patterns: [String], caseInsensitive: Bool
     ) -> [Range<String.Index>] {
         var spans: [Range<String.Index>] = []
-        let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
         for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: options)
-            else { continue }
+            guard let regex = compiled(pattern, caseInsensitive: caseInsensitive) else { continue }
             let full = NSRange(text.startIndex..., in: text)
             for match in regex.matches(in: text, range: full) {
                 if let range = Range(match.range, in: text) { spans.append(range) }
             }
         }
         return spans
+    }
+
+    /// A render runs every pattern on every line, and compiling costs more than
+    /// matching. `nonisolated(unsafe)`: NSCache is documented as thread-safe.
+    nonisolated(unsafe) private static let regexCache = NSCache<NSString, NSRegularExpression>()
+
+    private static func compiled(_ pattern: String, caseInsensitive: Bool) -> NSRegularExpression? {
+        let key = (caseInsensitive ? "i" : "s") + pattern as NSString
+        if let cached = regexCache.object(forKey: key) { return cached }
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: caseInsensitive ? [.caseInsensitive] : []
+        ) else { return nil }
+        regexCache.setObject(regex, forKey: key)
+        return regex
     }
 
     /// Negations, matched as whole spans rather than tokens.
@@ -655,6 +630,9 @@ public enum LexicalCompressor {
             + "should|could|can|must|have|has|had)\\s+not\\b",  // do not, will not
         "\\b(?:not|no|never|nor|neither|none|nothing|nobody|nowhere|"
             + "cannot|without)\\b",
+        // Without its filler word, "not just the UI" becomes "not the UI".
+        "(?:\\bnot|\\bnever|n['\u{2019}]t)\\s+(?:" + fillerWords.sorted().joined(separator: "|") + ")\\b",
+        "\\brather\\s+than\\b",
     ]
 
     static func negationSpans(in text: String) -> [Range<String.Index>] {
@@ -705,34 +683,6 @@ public enum LexicalCompressor {
             return true
         }
         return spans
-    }
-
-    static func lexicalClasses(in text: String) -> [Range<String.Index>: NLTag] {
-        let tagger = NLTagger(tagSchemes: [.lexicalClass])
-        tagger.string = text
-        var map: [Range<String.Index>: NLTag] = [:]
-        tagger.enumerateTags(
-            in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass,
-            options: [.omitWhitespace, .omitPunctuation]
-        ) { tag, range in
-            if let tag { map[range] = tag }
-            return true
-        }
-        return map
-    }
-
-    static func lemmaMap(in text: String) -> [Range<String.Index>: String] {
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text
-        var map: [Range<String.Index>: String] = [:]
-        tagger.enumerateTags(
-            in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma,
-            options: [.omitWhitespace, .omitPunctuation]
-        ) { tag, range in
-            if let tag, !tag.rawValue.isEmpty { map[range] = tag.rawValue }
-            return true
-        }
-        return map
     }
 
     // MARK: - Token rebuild

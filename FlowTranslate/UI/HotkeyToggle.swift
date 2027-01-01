@@ -4,17 +4,10 @@ import SwiftUI
 /// keycap beside it.
 ///
 /// Both of the app's headline features are reached by a global hotkey — ⌃⌥C for
-/// the floating captions, ⌃⌥Space for dictation anywhere — and until this existed
-/// they were presented as two unrelated things. Captions had a tinted switch on
-/// the main action row with the combination beside it; dictation had an 11 pt
-/// checkbox at the bottom of an inspector group, below the rulebook buttons. The
-/// same kind of control, at two sizes, in two styles, with two levels of
-/// prominence, for the two things the app is for.
-///
-/// One view, so they cannot drift again. The keycap is part of the control rather
-/// than a caption next to it: the combination *is* the feature, and a user who
-/// scans the window for "how do I do this without the window" needs to find it
-/// without reading.
+/// the floating captions, ⌃⌥Space for dictation anywhere — so both use this one
+/// view. The keycap is part of the control rather than a caption next to it: the
+/// combination *is* the feature, and a user who scans the window for "how do I do
+/// this without the window" needs to find it without reading.
 struct HotkeyToggle: View {
     /// What the hotkey does, in the app's `中文 English` form.
     let title: String
@@ -77,16 +70,11 @@ struct HotkeyToggle: View {
         .padding(.vertical, 8)
         // A card, not a row. Everything else on these pages is a plain control in
         // a stack; giving these two a filled, outlined container is what makes
-        // them read as a feature rather than as one more setting — and the fill
-        // and border carry the on/off state at a glance, from across the room.
+        // them read as a feature rather than as one more setting.
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(accent.opacity(isOn ? 0.16 : 0.10))
         )
-        // Lit whether the switch is on or off. An outline that appears only when
-        // the feature is running cannot advertise a feature that is not — and not
-        // running is exactly when the user needs to notice it. State is carried
-        // by the switch, which is the control that expresses it.
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(accent, lineWidth: 1.5)

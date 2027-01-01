@@ -39,7 +39,7 @@ jobs:
     name: Build & upload DMG
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
-    runs-on: macos-15
+    runs-on: macos-26
     # Signing requires a certificate + private key and an existing notarytool
     # credential profile on this runner. These secrets select their names.
     # Job-level env so the notarize step's `if` can actually see it (a step's `if`
@@ -53,7 +53,11 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          # An older SDK builds too, but silently leaves out the second translation model.
+          xcode-version: '>=26.4'
+
+      - name: Show SDK version
+        run: xcrun --sdk macosx --show-sdk-version
 
       - name: Ensure Metal Toolchain
         run: |
@@ -83,7 +87,7 @@ jobs:
         run: |
           TAG="${{ needs.release-please.outputs.tag_name }}"
           BODY="$(gh release view "$TAG" --json body -q .body)"
-          NOTE="> ⚠️ 此 DMG 未經 Apple 公證（unsigned build）。首次開啟請在 App 上按右鍵 → 打開，或執行 \`xattr -cr /Applications/FlowTranslate.app\`。"
+          NOTE="> ⚠️ 此 DMG 未經 Apple 公證（unsigned build）。首次開啟被擋下時，到「系統設定 → 隱私權與安全性」最下方按「強制打開」。If macOS blocks the first launch, press Open Anyway at the bottom of System Settings > Privacy & Security."
           case "$BODY" in
             *"unsigned build"*) echo "note already present" ;;
             *) gh release edit "$TAG" --notes "$BODY

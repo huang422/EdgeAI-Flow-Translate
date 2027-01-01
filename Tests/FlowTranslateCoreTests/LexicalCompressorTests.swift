@@ -140,13 +140,6 @@ import Testing
         #expect(LexicalCompressor.isProtected("doesn't"))
     }
 
-    @Test func lemmatizationShortensButKeepsMeaning() {
-        let out = LexicalCompressor.compress(
-            "The tests were running slowly", level: .free, profile: .balanced
-        )
-        #expect(out.lowercased().contains("test"))
-    }
-
     @Test func synonymsShortenKnownVerboseWords() {
         let out = LexicalCompressor.compress(
             "Utilize the configuration to obtain approximately the same result",
@@ -227,5 +220,85 @@ import Testing
 
     @Test func negativesContractAnywhere() {
         #expect(compress("Run the tests. If they fail, do not.").contains("don't"))
+    }
+}
+
+/// Words of direction, condition and quantity decide what is being asked for.
+@Suite struct MeaningBearingStopwordTests {
+    private func compress(_ text: String) -> String {
+        LexicalCompressor.compress(text, level: .free, profile: .balanced, language: .english)
+    }
+
+    private func render(_ goal: String) -> String {
+        PromptRenderer.render(PromptIR(goal: goal), options: .init(kind: .prompt, symbolMode: .off)).content
+    }
+
+    @Test func oppositeInstructionsRenderDifferently() {
+        let off = render("Turn off the cache layer if the disk is full")
+        let on = render("Turn on the cache layer if the disk is full")
+        #expect(off.contains("Turn off cache layer if disk full"), "\(off)")
+        #expect(on.contains("Turn on cache layer if disk full"), "\(on)")
+    }
+
+    @Test(arguments: [
+        ("It works with the network off and fails with the network on", ["network off", "network on"]),
+        ("The parser throws index out of range on empty input", ["index out of range on empty input"]),
+        ("Retry only the failed uploads until the queue is empty", ["only", "until"]),
+        ("Move the parser from the app target to the core package", ["from", "to"]),
+    ])
+    func theDecidingWordsSurvive(_ text: String, _ kept: [String]) {
+        let out = compress(text)
+        for phrase in kept { #expect(out.contains(phrase), "\(phrase) missing: \(out)") }
+    }
+
+    /// "rather", "just" and the like are filler, except where they carry the contrast.
+    @Test(arguments: [
+        "Use a queue rather than a lock", "Fix the backend, not just the UI",
+        "Don't just log the error, retry it", "Never simply hide a failing test",
+    ])
+    func contrastsKeepTheirFillerWord(_ text: String) {
+        #expect(LexicalCompressor.compress(text, level: .careful) == text)
+    }
+
+    /// The rest of the list still earns its place.
+    @Test func articlesAndPronounsAreStillPruned() {
+        #expect(compress("Move the parser from the app target to the core package")
+            == "Move parser from app target to core package")
+    }
+}
+
+/// The normalizer removes a space before a full stop, and these open with one.
+@Suite struct DotNameCompressionTests {
+    @Test(arguments: [
+        "Add .env to .gitignore", "Never commit .env", "Use .NET 9", "Run ./foo then ../bar",
+        "Wait .5 seconds between attempts",
+        "Run git add . then git commit", "Stage everything, then git add .", "Run cd .. then ls",
+        "Copy foo.txt to ., then ls",
+    ])
+    func theSpaceBeforeADotNameSurvives(_ text: String) {
+        for level in [CompressionLevel.careful, .free] {
+            #expect(LexicalCompressor.compress(text, level: level, profile: .balanced) == text)
+        }
+    }
+
+    @Test func aGoalNamingDotFilesRendersThemWhole() {
+        let ir = PromptIR(goal: "Add .env to .gitignore", constraints: ["Do not commit .env"])
+        let content = PromptRenderer.render(ir, options: .init(kind: .prompt)).content
+        #expect(content.contains("<task>Add .env to .gitignore</task>"), "\(content)")
+        #expect(content.contains("commit .env"), "\(content)")
+    }
+
+    @Test func aStrandedFullStopStillCloses() {
+        #expect(LexicalCompressor.compress("Fix the uploader if you don't mind.", level: .careful)
+            == "Fix the uploader.")
+    }
+
+    @Test func aDotArgumentSurvivesTheWholePipeline() {
+        let ir = PromptOptimizer.optimize(
+            PromptIR(goal: "Run git add . then git commit", constraints: ["Never run git add ."]),
+            repoRoot: nil, request: "Run git add . then git commit. Never run git add .")
+        let content = PromptRenderer.render(ir, options: .init(kind: .prompt)).content
+        #expect(content.contains("git add . then git commit"), "\(content)")
+        #expect(content.contains("Never run git add .<"), "\(content)")
     }
 }

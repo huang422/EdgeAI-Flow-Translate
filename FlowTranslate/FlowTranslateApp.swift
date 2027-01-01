@@ -23,7 +23,7 @@ struct FlowTranslateApp: App {
                      height: AppEnvironment.fixtureDimension("Height", fallback: min(820, (NSScreen.main?.visibleFrame.height ?? 900) - 80)))
         .commands {
             CommandGroup(replacing: .appTermination) {
-                Button("結束 Flow Translate") { AppDelegate.requestTermination() }
+                Button("結束 Quit Flow Translate") { AppDelegate.requestTermination() }
                     .keyboardShortcut("q", modifiers: .command)
             }
             if AppEnvironment.isUIFixture {

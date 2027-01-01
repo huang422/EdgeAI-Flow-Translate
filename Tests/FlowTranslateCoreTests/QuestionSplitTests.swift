@@ -85,6 +85,70 @@ final class QuestionSplitTests: XCTestCase {
         XCTAssertEqual(result, ir)
     }
 
+    // MARK: - One sentence that asks and instructs
+
+    func testAnOrderInTheSameSentenceAsAQuestionKeepsGoalAndSteps() {
+        // Dictation has commas only, so all of this is one sentence, and "哪個"
+        // made the whole of it a question.
+        let ir = PromptIR(
+            goal: "修好啟動時的 crash", steps: ["找出造成 crash 的 commit", "補一個回歸測試"]
+        )
+        let result = PromptIRParser.classifying(
+            ir, from: "幫我修好啟動時的 crash，看看哪個 commit 造成的，然後補一個回歸測試"
+        )
+        XCTAssertEqual(result.goal, ir.goal)
+        XCTAssertEqual(result.steps, ir.steps)
+        XCTAssertTrue(result.asksAQuestion)
+        let prompt = PromptRenderer.render(result, options: .init(kind: .prompt, symbolMode: .off)).content
+        XCTAssertTrue(prompt.contains("補一個回歸測試"), prompt)
+        XCTAssertFalse(prompt.contains("Do not jump into implementation"), prompt)
+    }
+
+    func testAnOrderFollowedByAnInvitationToAskKeepsTheGoal() {
+        let ir = PromptIR(goal: "修好這個 bug")
+        for request in [
+            "修好這個 bug，有什麼問題再跟我說",
+            "修好 crash，會議前要完成，哪些檔案有改到跟我說",
+            "修好 crash，看看是哪個 commit 造成的",
+            "幫我修好 crash，是哪個 commit 造成的",
+            "為什麼會這樣，修好它",
+            "When the upload fails, add a retry",
+        ] {
+            XCTAssertEqual(PromptIRParser.classifying(ir, from: request).goal, ir.goal, request)
+        }
+        XCTAssertTrue(PromptIRParser.salvage(from: "修好這個 bug，有什麼問題再跟我說").asksForWork)
+    }
+
+    func testAPureQuestionWithoutAQuestionMarkStaysOne() {
+        let ir = PromptIR(goal: "The model's invented instruction")
+        for request in [
+            "把快捷鍵關掉要怎麼做",
+            "如果我用這個方式，檔案要匯出放在哪裡",
+            "把快取拿掉，會有什麼影響",
+            "把 timeout 設成 30 秒，為什麼還是斷線",
+            "加上重試之後，差別在哪",
+            "把快取拿掉，效能會不會變差",
+            "新增這個設定，要放在哪裡",
+            "哪個比較好，加上重試還是改成同步",
+            "為什麼把快取拿掉，加上重試，還是會失敗",
+            "Which is better, remove the cache or add a retry",
+            "why does it fail when I remove the cache, add a file and save",
+            "修好這個 bug，要改哪個檔案？",
+        ] {
+            let result = PromptIRParser.classifying(ir, from: request)
+            XCTAssertTrue(result.isPureQuestion, request)
+            XCTAssertTrue(PromptIRParser.salvage(from: request).isPureQuestion, request)
+        }
+    }
+
+    func testChineseQuestionsAreJoinedWithoutASpace() {
+        let result = PromptIRParser.classifying(
+            PromptIR(goal: "x"), from: "為什麼會跳動？要怎麼修？"
+        )
+        XCTAssertEqual(result.question, "為什麼會跳動？要怎麼修？")
+        XCTAssertEqual(PromptIR(question: "字幕會跳動。為什麼？").questions, ["字幕會跳動。為什麼？"])
+    }
+
     func testEveryQuestionInAMultiQuestionRequestIsKept() {
         let ir = PromptIR(goal: "比較兩種做法")
         let result = PromptIRParser.classifying(

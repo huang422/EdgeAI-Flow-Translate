@@ -2,9 +2,8 @@ import Foundation
 import Testing
 @testable import FlowTranslateCore
 
-/// Chinese used to be compressed by essentially nothing: the filler list was
-/// English and matched on `\b` word boundaries, which never occur in Chinese, so
-/// the one technique that *is* safe without part-of-speech tagging was a no-op.
+/// Filler removal is the one technique that is safe without part-of-speech
+/// tagging. Chinese needs its own list, and no `\b` word boundaries.
 @Suite("Chinese compression")
 struct ChineseCompressionTests {
 

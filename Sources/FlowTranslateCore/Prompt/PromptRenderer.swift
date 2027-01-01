@@ -5,10 +5,9 @@ import Foundation
 /// Not a cosmetic choice: each option is the structure its vendor documents as
 /// the one that works, and the two vendors document different structures.
 ///
-/// An earlier `labelled` layout (`TASK:` / `CONSTRAINTS:`) was a token or two
-/// cheaper per section than either of these. It was dropped because the saving
-/// is small and unsourced, while both of these are what the people who trained
-/// the models say to do.
+/// A plain `TASK:` / `CONSTRAINTS:` layout would be a token or two cheaper per
+/// section, but nothing backs it, while both of these are what the people who
+/// trained the models say to do.
 public enum PromptLayout: String, Codable, Sendable, CaseIterable, Identifiable {
     /// XML tags — `<task>`, `<context>`, `<constraints>`.
     ///
@@ -26,13 +25,6 @@ public enum PromptLayout: String, Codable, Sendable, CaseIterable, Identifiable 
     case codexMarkdown
 
     public var id: String { rawValue }
-    public var displayName: String {
-        switch self {
-        case .claudeXML: return "Claude（XML 標籤）"
-        case .codexMarkdown: return "Codex / AGENTS.md（Markdown）"
-        }
-    }
-
     /// Short form for a segmented control, where each option gets a fraction of
     /// the row and the full name is cut off.
     public var shortName: String {
@@ -139,7 +131,7 @@ public enum PromptRenderer {
         // never mentions, and make the UI advise syncing a rulebook to shorten
         // text that is not in the output. Compressing only the visible IR makes
         // all of them agree by construction.
-        let visible = ir.visible(at: options.detail)
+        let visible = ir.visible(at: options.detail, language: language, rulebook: options.rulebook)
         let compressed = SymbolCompressor.compress(
             visible, rulebook: options.rulebook, backend: backend, language: language
         )
@@ -266,7 +258,7 @@ public enum PromptRenderer {
             let asked = ir.questions
             blocks.append(section(
                 titles.question, asked.count > 1 ? numbered(asked) : asked,
-                layout: layout, inlineSingle: true
+                layout: layout
             ))
         }
 
@@ -295,11 +287,11 @@ public enum PromptRenderer {
             blocks.append(section(
                 titles.answerFirst,
                 [ir.isPureQuestion ? titles.answerOnlyBody : titles.answerThenActBody],
-                layout: layout, inlineSingle: true
+                layout: layout
             ))
         }
 
-        // No detail gating here. `PromptIR.visible(at:)` has already removed
+        // No detail gating here. `PromptIR.visible` has already removed
         // whatever this level does not print, upstream of symbolic compression —
         // which is where it has to happen, since the symbols the prompt uses are
         // a function of the sections that survive. Gating a second time here
@@ -339,22 +331,17 @@ public enum PromptRenderer {
         _ blocks: inout [String], _ title: String, _ items: [String], _ layout: PromptLayout
     ) {
         guard !items.isEmpty else { return }
-        blocks.append(section(title, items, layout: layout, inlineSingle: true))
+        blocks.append(section(title, items, layout: layout))
     }
 
-    /// Number the work items, so a multi-part request reads as a checklist.
-    ///
-    /// Anthropic's prompting guide asks for this directly: "provide instructions
-    /// as sequential steps using numbered lists or bullet points when the order
-    /// or completeness of steps matters". Completeness is the point — the failure
-    /// this addresses is the last requirement of a long request going missing,
-    /// and a numbered list is the one shape where a missing item is visible.
-    ///
-    /// The numbers are baked into the strings rather than left to the bullet
-    /// renderer, because `section` writes `- ` bullets everywhere else and one
-    /// section rendering differently from the rest is what tag consistency is
-    /// supposed to prevent.
     /// The task block: a one-line summary, then the ordered work under it.
+    ///
+    /// Numbered, so a multi-part request reads as a checklist. Anthropic's prompting
+    /// guide asks for this directly: "provide instructions as sequential steps using
+    /// numbered lists or bullet points when the order or completeness of steps
+    /// matters". Completeness is the point: the last requirement of a long request is
+    /// the one that goes missing, and a numbered list is the one shape where a missing
+    /// item is visible.
     ///
     /// Its own function because the goal is not a list item. Running it through
     /// `section` alongside the steps bulleted it — `- Rewrite the renderer`
@@ -365,7 +352,7 @@ public enum PromptRenderer {
         title: String, goal: String, steps: [String], layout: PromptLayout
     ) -> String {
         guard !steps.isEmpty else {
-            return section(title, [goal], layout: layout, inlineSingle: true)
+            return section(title, [goal], layout: layout)
         }
         let body = ([goal, ""] + steps).joined(separator: "\n")
         switch layout {
@@ -402,13 +389,13 @@ public enum PromptRenderer {
     }
 
     static func section(
-        _ title: String, _ items: [String], layout: PromptLayout, inlineSingle: Bool
+        _ title: String, _ items: [String], layout: PromptLayout
     ) -> String {
         switch layout {
         case .claudeXML:
             // A one-item section stays on one line: `<task>…</task>` reads as a
             // value, and the three-line form suggests a list that isn't there.
-            if inlineSingle, items.count == 1 { return "<\(title)>\(items[0])</\(title)>" }
+            if items.count == 1 { return "<\(title)>\(items[0])</\(title)>" }
             let body = items.map { bullet($0) }.joined(separator: "\n")
             return "<\(title)>\n\(body)\n</\(title)>"
         case .codexMarkdown:
@@ -437,7 +424,7 @@ public enum PromptRenderer {
         let name = options.nameOverride.map(slug) ?? derivedName(from: ir)
         let content = """
         ---
-        description: \(singleLine(descriptionText(for: ir, language: language)))
+        description: \(descriptionText(for: ir))
         ---
 
         \(prompt)
@@ -649,7 +636,7 @@ public enum PromptRenderer {
     /// *when* to use it — that pair is all Claude has when choosing among many
     /// skills.
     public static func skillDescription(for ir: PromptIR, language: PromptOutputLanguage) -> String {
-        let what = descriptionText(for: ir, language: language)
+        let what = descriptionText(for: ir)
         let when: String
         switch language {
         case .traditionalChinese:
@@ -660,11 +647,8 @@ public enum PromptRenderer {
         return String("\(what) \(when)".prefix(maxDescriptionLength))
     }
 
-    static func descriptionText(for ir: PromptIR, language: PromptOutputLanguage) -> String {
-        let goal = ir.goal.isEmpty ? "Runs a composed task." : ir.goal
-        // Third person: an imperative goal ("Add a retry") already reads that
-        // way, so only first-person openers need rewriting.
-        return singleLine(goal)
+    static func descriptionText(for ir: PromptIR) -> String {
+        singleLine(ir.goal.isEmpty ? "Runs a composed task." : ir.goal)
     }
 
     /// Frontmatter values are single-line, and must not carry XML tags.

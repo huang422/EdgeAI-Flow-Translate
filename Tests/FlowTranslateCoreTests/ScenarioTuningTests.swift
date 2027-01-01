@@ -8,7 +8,6 @@ import Testing
         // trailing silence than edited video before a sentence is finalized.
         #expect(SegmentationTuning.meeting.minSilence > SegmentationTuning.video.minSilence)
         #expect(SegmentationTuning.meeting.minSpeech >= SegmentationTuning.video.minSpeech)
-        #expect(SegmentationTuning.meeting.maxSpeech >= SegmentationTuning.video.maxSpeech)
     }
 
     @Test func scenarioMapsToProfile() {

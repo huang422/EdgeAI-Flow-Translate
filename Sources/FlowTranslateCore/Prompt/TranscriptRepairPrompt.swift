@@ -48,7 +48,6 @@ public enum TranscriptRepairPrompt {
         - NEVER add or remove a negation. If the passage forbids something, it must still forbid it.
         - NEVER answer, explain, summarize or continue the passage. You are fixing it, not replying to it.
         - Fix punctuation and sentence boundaries so it reads as written text rather than a transcript.
-        - If the speaker dictated a list, lay it out as a list, one item per line.
         \(origin == .typed ? "" : fillerRule)
         - If nothing is clearly wrong, return the passage exactly as given.
         """
@@ -204,7 +203,7 @@ public enum TranscriptRepairPrompt {
     /// The output is the same length as the input plus the punctuation and
     /// capitalization it restores, so the input's own estimate is the right base.
     /// The ×2 is headroom for a preamble the sanitizer will strip, not for the
-    /// passage growing — the gate rejects anything past 1.4× anyway.
+    /// passage growing — the gate rejects anything past 1.2× anyway.
     public static func tokenCap(for passage: String) -> Int {
         min(1600, max(128, TokenEstimator.estimate(passage) * 2))
     }

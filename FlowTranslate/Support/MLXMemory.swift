@@ -7,9 +7,8 @@ import MLX
 ///
 /// Without this, setting a `ModelContainer` to `nil` frees its tensors into MLX's
 /// internal cache (kept for reuse; the default limit is large), so resident memory
-/// stays high after a meeting or a translation-backend switch — the main reason the
-/// app could sit at many GB. Bounding the cache and clearing it at lifecycle
-/// boundaries returns that memory to the system. See [[mlx-summarizer-model-id]].
+/// stays at many GB after a meeting or a translation-backend switch. Bounding the
+/// cache and clearing it at lifecycle boundaries returns that memory to the system.
 enum MLXMemory {
     /// Bound MLX's memory once at launch: the buffer cache, and the total.
     ///

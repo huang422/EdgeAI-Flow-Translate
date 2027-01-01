@@ -52,11 +52,10 @@ struct SymbolSavingTests {
         }
     }
 
-    /// A counter-intuitive rule compresses to `SYMBOL — reason`: the symbol
-    /// because the encoding study measured format as irrelevant to compliance,
-    /// and the reason because stating *why* is the part that is not.
-    @Test("a counter-intuitive rule compresses, and keeps its reason")
-    func counterIntuitiveRulesCompressWithTheirReason() {
+    /// The encoding study measured format as irrelevant to compliance, so these
+    /// rules compress to a bare symbol like any other.
+    @Test("a counter-intuitive rule compresses to its symbol alone")
+    func counterIntuitiveRulesCompressToTheSymbol() {
         let workflowIR = PromptIR(
             goal: "Refactor the uploader",
             constraints: ["explain before implementing", "don't guess, ask"]
@@ -77,8 +76,7 @@ struct SymbolSavingTests {
         #expect(!artifact.content.contains("Explain what you are going to change"))
     }
 
-    /// The saving this change bought, measured rather than asserted: eleven of
-    /// the fifty-two rules used to be spelled out in full at every mode.
+    /// The saving, measured rather than asserted.
     @Test("compressing the counter-intuitive rules is a material saving")
     func counterIntuitiveCompressionSaves() {
         let ir = PromptIR(

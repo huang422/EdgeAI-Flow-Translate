@@ -50,16 +50,10 @@ public enum SelfCorrectionCues {
     /// Counted rather than tested, because the budget scales: one cue buys one
     /// merge, three buy three. A passage that corrects itself repeatedly is
     /// exactly the one that legitimately shrinks the most.
-    /// Counted by **consuming** each match, longest cue first.
     ///
-    /// Counting each cue independently double-counted every compound: "actually
-    /// no" scored once as the phrase and once again for the bare `actually`
-    /// inside it, so one correction bought two merges' worth of deletion — 50
-    /// tokens instead of 25, `dropAllowance` 2 instead of 1, and twice the
-    /// edit-distance bonus. `PassageRepairGate` then accepted a repair that had
-    /// deleted about twice what the speaker licensed. The doc on `english` claimed
-    /// longest-first ordering prevented this; it does, but only for
-    /// `stripped(from:)`, which consumes its matches. This one has to as well.
+    /// Counted by **consuming** each match, longest cue first. Otherwise "actually
+    /// no" scores once as the phrase and once again for the bare `actually` inside
+    /// it, and one correction buys two merges' worth of deletion.
     public static func count(in text: String) -> Int {
         let lowered = text.lowercased()
         var total = 0

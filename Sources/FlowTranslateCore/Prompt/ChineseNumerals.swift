@@ -6,15 +6,12 @@ import Foundation
 /// The repair gates hold digits sacred — a number in the output that was not in
 /// the input means the model made a quantity up, and the whole passage is
 /// thrown away for it. `digitRuns` counts only positional digits, deliberately:
-/// 一 二 三 十 百 carry a numeric value in Unicode, and counting them made every
-/// ordinary Chinese sentence look full of numbers, so 幫我看**一**下 could not be
-/// repaired at all.
+/// 一 二 三 十 百 carry a numeric value in Unicode, and counting them makes every
+/// ordinary Chinese sentence look full of numbers, such as 幫我看**一**下.
 ///
 /// That leaves a gap this closes. A speaker says 三十秒 and the model writes
 /// "30 秒" — correct, and the kind of tidying the pass exists for — but the
-/// original has no digit runs and the repair has one, so it reads as invented
-/// and the passage is rejected. Seen in the field as
-/// `fallback=numberInvented` on a passage with no digit in it anywhere.
+/// original has no digit runs and the repair has one, so it reads as invented.
 ///
 /// Only the *invented* side consults this. Chinese numerals stay out of the
 /// "numbers were dropped" accounting, because that is the check whose

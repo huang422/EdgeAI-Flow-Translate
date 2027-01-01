@@ -17,15 +17,6 @@ public enum PromptArtifactKind: String, Sendable, Equatable, CaseIterable, Ident
     case rules
 
     public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .prompt: return "Prompt（剪貼簿）"
-        case .skill: return "Skill（.claude/skills）"
-        case .command: return "Slash command（.claude/commands）"
-        case .rules: return "規則本（.claude/rules）"
-        }
-    }
 }
 
 /// A file that ships alongside the main artifact — the `references/*.md` half

@@ -5,10 +5,11 @@ import FlowTranslateCore
 /// System-audio capture (ScreenCaptureKit), emitting 16 kHz mono Float32 AudioChunks (T019).
 /// System-audio capture requires the "Screen Recording" permission (TCC).
 @available(macOS 13.0, *)
-public final class SystemAudioTap: NSObject, AudioCapturing, SCStreamOutput, @unchecked Sendable {
+public final class SystemAudioTap: NSObject, AudioCapturing, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public let source: AudioSourceType = .system
     public private(set) var isCapturing: Bool = false
     public var onChunk: ((AudioChunk) -> Void)?
+    public var onStopped: ((_ byUser: Bool) -> Void)?
 
     private var stream: SCStream?
     private let converter = AudioConverter()
@@ -41,7 +42,7 @@ public final class SystemAudioTap: NSObject, AudioCapturing, SCStreamOutput, @un
         config.height = 2
         config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
             try await stream.startCapture()
@@ -61,6 +62,13 @@ public final class SystemAudioTap: NSObject, AudioCapturing, SCStreamOutput, @un
         stream = nil
         isCapturing = false
         Task { try? await s?.stopCapture() }
+    }
+
+    // MARK: - SCStreamDelegate
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        guard isCapturing else { return }
+        onStopped?((error as? SCStreamError)?.code == .userStopped)
     }
 
     // MARK: - SCStreamOutput

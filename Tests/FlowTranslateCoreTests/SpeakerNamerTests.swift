@@ -30,16 +30,13 @@ struct SpeakerNamerTests {
         #expect(namer.name(for: "2") == first)
     }
 
-    /// Stricter than "no repeated pair", and deliberately: the caption band shows
-    /// the model half alone, so that half has to identify the speaker by itself.
+    /// Stricter than "no repeated pair": names that share a word are easily confused.
     @Test("ten speakers get ten distinct models and ten distinct fruits")
     func bothHalvesAreDrawnWithoutReplacement() {
         var namer = SpeakerNamer()
         let names = (1...10).map { namer.name(for: "\($0)") }
         #expect(Set(names.map(\.model)).count == 10)
         #expect(Set(names.map(\.fruit)).count == 10)
-        #expect(names.allSatisfy { $0.modelIsUnique })
-        #expect(names.allSatisfy { $0.short == $0.model })
     }
 
     @Test("past the pools, numbering resumes")
@@ -48,9 +45,6 @@ struct SpeakerNamerTests {
         let names = (1...13).map { namer.name(for: "\($0)") }
         #expect(names[10].full == "Speaker 11")
         #expect(names[12].full == "Speaker 13")
-        // A numbered speaker shows its whole label in the band; "Speaker" alone
-        // would name every one of them.
-        #expect(names[10].short == "Speaker 11")
         #expect(Set(names.map(\.full)).count == 13)
     }
 
@@ -60,19 +54,6 @@ struct SpeakerNamerTests {
         let before = namer.name(for: "1")
         namer.reset()
         #expect(namer.name(for: "9") == before)
-    }
-
-    /// The overlay reserves this column on every row, so it is sized from the
-    /// widest name the generator can produce. If a name could escape the list the
-    /// column measures, it would be truncated on screen.
-    @Test("every producible name is in the list the UI measures")
-    func measurableNamesCoverTheGenerator() {
-        var namer = SpeakerNamer()
-        for index in 1...10 {
-            let name = namer.name(for: "\(index)")
-            #expect(SpeakerNamer.allFullNames.contains(name.full))
-            #expect(SpeakerNamer.allShortNames.contains(name.short))
-        }
     }
 
     @Test("blank and duplicate ids do not mint extra speakers")
@@ -96,9 +77,7 @@ struct DiarizationSensitivityTests {
         #expect(DiarizationSensitivity.balanced.clusteringThreshold
             < DiarizationSensitivity.merge.clusteringThreshold)
         // FluidAudio derives the speaker-assignment threshold as `× 1.2`, and
-        // `SpeakerManager` documents 0.65 as its default. The old 0.7 produced
-        // 0.84 — 29% looser than recommended, which is what let five voices
-        // collapse into two.
+        // `SpeakerManager` documents 0.65 as its default.
         let assignment = DiarizationSensitivity.balanced.clusteringThreshold * 1.2
         #expect(abs(assignment - 0.66) < 0.01)
     }
@@ -207,12 +186,12 @@ struct QuickInsertModeTests {
 
     @Test func aGeneratedNameWrapsAtTheJoin() {
         let name = SpeakerName(model: "Claude", fruit: "Mango")
-        #expect(name.wrapped == "Claude\nMango")
+        #expect(SpeakerName.wrapping(name.full) == "Claude\nMango")
     }
 
     @Test func aNumberedSpeakerWrapsToo() {
-        let name = SpeakerName(model: "Speaker", fruit: "11", modelIsUnique: false)
-        #expect(name.wrapped == "Speaker\n11")
+        let name = SpeakerName(model: "Speaker", fruit: "11")
+        #expect(SpeakerName.wrapping(name.full) == "Speaker\n11")
     }
 
     /// Restored transcript lines arrive as plain strings, not as `SpeakerName`.
@@ -236,15 +215,12 @@ struct QuickInsertModeTests {
     ///
     /// Numbers are covered by a stand-in rather than enumerated: past ten
     /// speakers the halves are `Speaker` and a running count, and `88` is the
-    /// widest two digits. Beyond ninety-nine speakers on one source the count
-    /// grows a third digit and outruns the stand-in — the column then widens for
-    /// that row instead of cutting the number, which is why both speaker columns
-    /// use `minWidth` rather than a fixed width.
+    /// widest two digits.
     @Test func everyHalfIsAMeasuredCandidate() {
         var namer = SpeakerNamer()
         for index in 0..<12 {
             let name = namer.name(for: "speaker\(index)")
-            for half in name.wrapped.split(separator: "\n").map(String.init) {
+            for half in SpeakerName.wrapping(name.full).split(separator: "\n").map(String.init) {
                 let covered = SpeakerNamer.allNameHalves.contains(half)
                     || (half.allSatisfy(\.isNumber) && half.count <= 2)
                 #expect(covered, "\(half)")

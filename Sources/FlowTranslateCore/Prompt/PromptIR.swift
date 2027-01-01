@@ -162,16 +162,46 @@ public struct PromptIR: Codable, Sendable, Equatable {
     /// so a symbol appearing only inside a dropped `out_of_scope` downgrades the
     /// entire prompt and the UI advises syncing to shorten text that is not there.
     ///
-    /// Every section is gated the same way, by `PromptDetailLevel.includes` —
-    /// never by content, which would put the level rule in two places that have to
-    /// agree by hand.
-    public func visible(at detail: PromptDetailLevel) -> PromptIR {
+    /// Every section is gated the same way, by `PromptDetailLevel.includes`. A
+    /// boundary the request stated outlives its section by moving into
+    /// `constraints`; only the linter's own default line goes with it.
+    public func visible(
+        at detail: PromptDetailLevel, language: PromptOutputLanguage, rulebook: PromptRulebook
+    ) -> PromptIR {
         var result = self
-        if !detail.includes(.scopeExclusions) { result.scopeExclusions = [] }
+        if !detail.includes(.scopeExclusions) {
+            result.constraints += scopeExclusions
+                .filter { $0 != PromptOptimizer.defaultScopeExclusion }
+                .map { Self.prohibition(from: $0, language: language, rulebook: rulebook) }
+            result.scopeExclusions = []
+        }
         if !detail.includes(.failureCases) { result.failureCases = [] }
         if !detail.includes(.tools) { result.suggestedTools = [] }
         return result
     }
+
+    /// A boundary worded so it still reads as one among the constraints, where
+    /// "the parser" alone would say nothing.
+    private static func prohibition(
+        from item: String, language: PromptOutputLanguage, rulebook: PromptRulebook
+    ) -> String {
+        let isRule = SymbolCompressor.leadingSymbol(of: item).flatMap(rulebook.rule(for:)) != nil
+        // 別 forbids only at the front: "OrderRepository 類別" is a class name.
+        let isNegated = item.hasPrefix("別")
+            || SymbolCompressor.isNegated(item.replacingOccurrences(of: "別", with: ""))
+        let lowered = item.lowercased()
+        let limits = boundaryOpeners.contains { lowered.hasPrefix($0) }
+        guard !isRule, !isNegated, !limits else { return item }
+        return (language == .traditionalChinese ? "不要更動：" : "Do not change: ") + item
+    }
+
+    /// Openers that already draw a boundary. "Do not change: only edit X" would
+    /// say the opposite.
+    private static let boundaryOpeners = [
+        "keep ", "leave ", "preserve ", "retain ", "maintain ", "stay ", "only ",
+        "limit ", "restrict ", "skip ", "exclude ", "ignore ",
+        "保留", "保持", "維持", "只", "僅", "限", "排除", "跳過", "忽略", "避免",
+    ]
 
     // Declared explicitly rather than synthesized: `stringList` names
     // `CodingKeys` in its signature, and a static member referring to the type
@@ -277,16 +307,16 @@ public struct PromptIR: Codable, Sendable, Equatable {
         for sentence in sentences {
             pending.append(sentence)
             guard QuestionDetector.isQuestion(sentence) else { continue }
-            grouped.append(pending.joined(separator: " "))
+            grouped.append(pending.reduce("", SentenceSplitter.join))
             pending = []
         }
         if !pending.isEmpty {
             // Whatever is left asked nothing. Append it to the previous question
             // instead of dropping it — it is still something the user said.
             if grouped.isEmpty {
-                grouped = [pending.joined(separator: " ")]
+                grouped = [pending.reduce("", SentenceSplitter.join)]
             } else {
-                grouped[grouped.count - 1] += " " + pending.joined(separator: " ")
+                grouped[grouped.count - 1] = pending.reduce(grouped[grouped.count - 1], SentenceSplitter.join)
             }
         }
         return grouped

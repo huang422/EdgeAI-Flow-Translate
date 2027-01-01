@@ -3,106 +3,91 @@ import XCTest
 
 final class PrefixStableTextTests: XCTestCase {
 
-    // MARK: - First candidate
-
-    func testFirstCandidateShowsImmediately() {
-        var t = PrefixStableText()
-        XCTAssertEqual(t.update(candidate: "我想要"), "我想要")
+    /// Feeds one candidate per second and returns what was shown after each.
+    private func shown(_ candidates: [String], every step: TimeInterval = 1) -> [String] {
+        var text = PrefixStableText()
+        return candidates.enumerated().map { text.update(candidate: $1, at: Double($0) * step) }
     }
 
-    func testEmptyCandidateIsIgnored() {
-        var t = PrefixStableText()
-        XCTAssertEqual(t.update(candidate: "   "), "")
-        XCTAssertEqual(t.update(candidate: "你好"), "你好")
+    // MARK: - Growing
+
+    func testFirstCandidateShowsWithoutItsLastCharacters() {
+        XCTAssertEqual(shown(["我們明天要去商店買東西"]), ["我們明天要去"])
     }
 
-    // MARK: - Monotonic growth (the whole point)
-
-    func testAgreeingCandidatesExtendDisplay() {
-        var t = PrefixStableText()
-        t.update(candidate: "我想要去")
-        // Second candidate shares the prefix and extends it.
-        XCTAssertEqual(t.update(candidate: "我想要去商店"), "我想要去")
-        // Third agrees with second → stable prefix grows.
-        XCTAssertEqual(t.update(candidate: "我想要去商店買"), "我想要去商店")
+    func testTooShortOrEmptyCandidatesShowNothing() {
+        XCTAssertEqual(shown(["", "   ", "我想要", "我想要去吧"]), ["", "", "", ""])
     }
 
-    func testHeadRewriteFreezesDisplay() {
-        var t = PrefixStableText(conflictLimit: 3)
-        t.update(candidate: "我想要去")
-        // Retranslation reorders the head ("我明天想去…") → conflict → freeze.
-        XCTAssertEqual(t.update(candidate: "我明天想去商店"), "我想要去")
-        XCTAssertEqual(t.update(candidate: "我明天想去商店"), "我想要去")
+    func testOnlyWhatTwoCandidatesAgreeOnIsAdded() {
+        XCTAssertEqual(shown(["我們明天要去商店買東西", "我們明天要去商店買一些新鮮的水果", "我們明天要去商店買一些新鮮的水果和牛奶給你"]),
+                       ["我們明天要去", "我們明天要去商店買", "我們明天要去商店買一些新鮮的水果"])
     }
 
-    func testDisplayNeverRewritesHeadWhileGrowing() {
-        var t = PrefixStableText()
-        var previous = ""
-        for cand in ["我想", "我想要", "我想要去商", "我想要去商店買東西"] {
-            let shown = t.update(candidate: cand)
-            XCTAssertTrue(shown.hasPrefix(previous), "\(shown) should extend \(previous)")
-            previous = shown
-        }
+    func testAShorterCandidateTakesNothingAway() {
+        XCTAssertEqual(shown(["我們明天要去商店買東西", "我們明天要去"], every: 5), ["我們明天要去", "我們明天要去"])
     }
 
-    // MARK: - Conflict resync
+    // MARK: - Replacing
 
-    func testPersistentConflictResyncsOnce() {
-        var t = PrefixStableText(conflictLimit: 3)
-        t.update(candidate: "我想要去")
-        XCTAssertEqual(t.update(candidate: "明天我想去商店"), "我想要去")   // conflict 1
-        XCTAssertEqual(t.update(candidate: "明天我想去商店"), "我想要去")   // conflict 2
-        // Third consecutive conflict → resync to the latest candidate.
-        XCTAssertEqual(t.update(candidate: "明天我想去商店買菜"), "明天我想去商店買菜")
+    private let first = "我們明天要去商店買東西", other = "明天我們會去商店買一些東西回來"
+
+    func testOneDifferentCandidateChangesNothing() {
+        XCTAssertEqual(shown([first, other], every: 60), ["我們明天要去", "我們明天要去"])
     }
 
-    func testAgreementResetsConflictCounter() {
-        var t = PrefixStableText(conflictLimit: 2)
-        t.update(candidate: "我想要去")
-        _ = t.update(candidate: "明天想去")                 // conflict 1
-        _ = t.update(candidate: "明天想去商店")             // stable extends lastCandidate…
-        // LCP(明天想去, 明天想去商店) = 明天想去 → doesn't prefix "我想要去" → conflict 2 → resync
-        XCTAssertEqual(t.displayed, "明天想去商店")
+    func testAgreedNewWordingReplacesOnceItWasReadLongEnough() {
+        XCTAssertEqual(shown([first, other, other], every: 0.9).last, "我們明天要去")
+        XCTAssertEqual(shown([first, other, other], every: 1).last, "明天我們會去商店買一")
     }
 
-    // MARK: - Commit
-
-    func testCommitAlwaysWins() {
-        var t = PrefixStableText()
-        t.update(candidate: "我想要去")
-        t.update(candidate: "我想要去商店")
-        XCTAssertEqual(t.commit("我明天想去商店。"), "我明天想去商店。")
-        XCTAssertEqual(t.displayed, "我明天想去商店。")
+    func testReplacementWaitsForTwoSecondsAfterEveryChange() {
+        var text = PrefixStableText()
+        text.update(candidate: "我們明天要去商店買東西", at: 0)
+        text.update(candidate: "我們明天要去商店買東西吃喝", at: 1.5)
+        text.update(candidate: other, at: 2)
+        XCTAssertEqual(text.update(candidate: other, at: 3.4), "我們明天要去商店")
+        XCTAssertEqual(text.update(candidate: other, at: 3.5), "明天我們會去商店買一")
     }
 
-    func testResetClearsEverything() {
-        var t = PrefixStableText()
-        t.update(candidate: "hello there")
-        t.reset()
-        XCTAssertEqual(t.displayed, "")
-        XCTAssertEqual(t.update(candidate: "next utterance"), "next utterance")
+    func testAShorterAgreementNeverReplaces() {
+        let long = "我們明天要去商店買很多東西回來"
+        XCTAssertEqual(shown([long, "明天去商店買些東西", "明天去商店買些東西"], every: 10).last, "我們明天要去商店買很")
     }
 
-    // MARK: - Word-boundary snapping (spaced scripts)
-
-    func testLatinPrefixSnapsToWordBoundary() {
-        // "I want to compute" vs "I want to computer…" share "I want to compu"
-        // mid-word — the stable prefix must fall back to "I want to".
-        let p = PrefixStableText.stablePrefix("I want to compute this", "I want to computer science")
-        XCTAssertEqual(p, "I want to")
+    func testResetForgetsTheLastSentence() {
+        var text = PrefixStableText()
+        text.update(candidate: first, at: 0)
+        text.reset()
+        XCTAssertEqual(text.displayed, "")
+        XCTAssertEqual(text.update(candidate: other, at: 0.1), "明天我們會去商店買一")
     }
 
-    func testCJKPrefixKeepsPerCharacter() {
-        let p = PrefixStableText.stablePrefix("我想要去商店", "我想要去學校")
-        XCTAssertEqual(p, "我想要去")
+    // MARK: - Spaced scripts
+
+    func testLatinTextNeverEndsInsideAWord() {
+        XCTAssertEqual(PrefixStableText.agreed("I want to compute this", "I want to computer science", holdBack: 0), "I want to")
+        XCTAssertEqual(PrefixStableText.agreed("I want to go home now", "I want to go home now", holdBack: 5), "I want to go")
+        XCTAssertEqual(PrefixStableText.agreed("Hello", "Helmet on", holdBack: 0), "")
     }
 
-    func testIdenticalCandidates() {
-        let p = PrefixStableText.stablePrefix("same text", "same text")
-        XCTAssertEqual(p, "same text")
+    func testCJKAgreementStopsAtAnyCharacter() {
+        XCTAssertEqual(PrefixStableText.agreed("我想要去商店", "我想要去學校", holdBack: 0), "我想要去")
+        XCTAssertEqual(PrefixStableText.agreed("abc", "xyz", holdBack: 0), "")
     }
 
-    func testNoCommonPrefix() {
-        XCTAssertEqual(PrefixStableText.stablePrefix("abc", "xyz"), "")
+    // MARK: - What is sent to the translator
+
+    func testTheLastWordWaitsUntilItIsComplete() {
+        XCTAssertEqual(PrefixStableText.settledSource("Henry F Philli"), nil)
+        XCTAssertEqual(PrefixStableText.settledSource("The screw was made by Philli"), "The screw was made by")
+        XCTAssertEqual(PrefixStableText.settledSource("That is not true."), "That is not true.")
+        XCTAssertEqual(PrefixStableText.settledSource("Yes, sure."), nil)
+        XCTAssertEqual(PrefixStableText.settledSource(""), nil)
+    }
+
+    func testTextWithoutSpacesIsSentWhole() {
+        XCTAssertEqual(PrefixStableText.settledSource("今日の会議"), "今日の会議")
+        XCTAssertEqual(PrefixStableText.settledSource("오늘 회의에서 새로운 일정을"), "오늘 회의에서 새로운")
     }
 }

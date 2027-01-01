@@ -71,4 +71,32 @@ struct DictationEngineChoiceTests {
         promptReset.resetPromptSettings()
         #expect(promptReset.promptDictationEngine == .automatic)
     }
+
+    /// The built-in recognizer has no mixed mode, so the stored choice stays and
+    /// only the locale it runs in follows the Mac's language order.
+    @Test("mixed speech on the built-in engine follows the Mac's language order", arguments: [
+        (["en-US", "zh-Hant-TW"], "en-US"),
+        (["zh-Hant-TW", "en-US"], "zh-TW"),
+        (["ja-JP", "en-GB", "zh-Hant-TW"], "en-US"),
+        (["ja-JP"], "en-US"),
+        ([], "en-US"),
+    ])
+    func mixedFollowsPreferredLanguages(preferred: [String], expected: String) {
+        for stored in ["auto", ""] {
+            #expect(ResolvedDictationEngine.appleSpeech.recognizerLanguage(
+                stored: stored, preferredLanguages: preferred) == expected)
+            #expect(ResolvedDictationEngine.nemotron.recognizerLanguage(
+                stored: stored, preferredLanguages: preferred) == "auto")
+        }
+    }
+
+    @Test("a named language is only rewritten for Nemotron's Mandarin tag")
+    func namedLanguages() {
+        for code in ["zh-TW", "en-US"] {
+            #expect(ResolvedDictationEngine.appleSpeech.recognizerLanguage(
+                stored: code, preferredLanguages: ["ja-JP"]) == code)
+        }
+        #expect(ResolvedDictationEngine.nemotron.recognizerLanguage(stored: "zh-TW") == "zh-CN")
+        #expect(ResolvedDictationEngine.nemotron.recognizerLanguage(stored: "en-US") == "en-US")
+    }
 }

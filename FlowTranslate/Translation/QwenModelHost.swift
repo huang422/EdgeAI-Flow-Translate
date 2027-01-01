@@ -10,8 +10,9 @@ import MLXLMCommon
 /// This is the core of the memory budget on a 16 GB machine.
 ///
 /// Files are fetched via `MLXModelDownloader` (plain `URLSession`) and loaded with
-/// a directory-based `ModelConfiguration`, avoiding the Hugging Face Hub client
-/// (see [[mlx-hub-download-location]]). Generation strips Qwen3 `<think>` blocks.
+/// a directory-based `ModelConfiguration`, avoiding the Hugging Face Hub client,
+/// which refuses to download on a personal hotspot. Generation strips Qwen3
+/// `<think>` blocks.
 ///
 /// Access is effectively serialized: all callers drive it from the MainActor and
 /// the translation / summary phases never overlap, so one model runs one generation
@@ -72,14 +73,12 @@ final class QwenModelHost: @unchecked Sendable {
     func generate(
         system: String, user: String, maxTokens: Int,
         temperature: Float, topP: Float = 0.9, repetitionPenalty: Float? = 1.1,
-        repetitionContextSize: Int = 20,
-        shouldStop: @escaping @Sendable () -> Bool = { false }
+        repetitionContextSize: Int = 20
     ) async -> String? {
         await run(
             system: system, user: user, maxTokens: maxTokens,
             temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
-            repetitionContextSize: repetitionContextSize,
-            shouldStop: shouldStop, onProgress: nil
+            repetitionContextSize: repetitionContextSize, onProgress: nil
         )
     }
 
@@ -93,14 +92,12 @@ final class QwenModelHost: @unchecked Sendable {
         system: String, user: String, maxTokens: Int,
         temperature: Float, topP: Float = 0.9, repetitionPenalty: Float? = 1.1,
         repetitionContextSize: Int = 20,
-        shouldStop: @escaping @Sendable () -> Bool = { false },
         onProgress: @escaping @Sendable (Int) -> Void
     ) async -> String? {
         await run(
             system: system, user: user, maxTokens: maxTokens,
             temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
-            repetitionContextSize: repetitionContextSize,
-            shouldStop: shouldStop, onProgress: onProgress
+            repetitionContextSize: repetitionContextSize, onProgress: onProgress
         )
     }
 
@@ -108,12 +105,7 @@ final class QwenModelHost: @unchecked Sendable {
     /// ~1% of the cost of reporting every token.
     static let progressStride = 8
 
-    /// The single generation path. `generate` forwards to it unchanged, so the
-    /// live-translation, transcript-correction and summary callers keep byte-for-byte
-    /// identical behaviour; only the optional progress callback is new.
-    /// Both new parameters are defaulted to the previous behaviour, so every
-    /// existing caller — live translation, transcript correction, the summarizer,
-    /// the prompt compiler — generates byte-for-byte as before.
+    /// The single generation path.
     ///
     /// `repetitionContextSize` is a knob because 20 tokens is the right window
     /// for a one-sentence answer and the wrong one for a passage: a degenerate
@@ -121,16 +113,12 @@ final class QwenModelHost: @unchecked Sendable {
     /// a whole-transcript repair generates ten times as many tokens as anything
     /// else here.
     ///
-    /// `shouldStop` exists because a long generation has no other checkpoint.
-    /// `MLXLMCommon.generate`'s closure was consulted only for the token cap, so
-    /// a cancelled task kept the GPU until the cap was reached — and
-    /// `cancelAndDrain()` is called *before a meeting starts*, so a stale
-    /// half-minute repair would have delayed a meeting by half a minute.
+    /// Cancellation is checked between tokens, because a long generation has no
+    /// other checkpoint and a meeting waits for it to stop before starting.
     private func run(
         system: String, user: String, maxTokens: Int,
         temperature: Float, topP: Float, repetitionPenalty: Float?,
         repetitionContextSize: Int = 20,
-        shouldStop: @escaping @Sendable () -> Bool = { false },
         onProgress: (@Sendable (Int) -> Void)?
     ) async -> String? {
         guard (try? await ensureLoaded()) != nil, let container else { return nil }
@@ -149,14 +137,12 @@ final class QwenModelHost: @unchecked Sendable {
             // is a final hard cap in case `maxTokens` is left nil upstream.
             // Report every Nth token, not every token. This closure runs once
             // per generated token, and each consumer hops to the MainActor,
-            // writes a `@Published` value and re-evaluates a view body — one of
-            // them also resizes an NSPanel. At a 900-token cap that was 900
-            // task allocations and 900 view invalidations per compile, for a
+            // writes a `@Published` value and re-evaluates a view body, for a
             // counter nobody can read changing that fast.
             let result = try MLXLMCommon.generate(input: input, parameters: params, context: context) { tokens in
                 if tokens.count % Self.progressStride == 0 {
                     onProgress?(tokens.count)
-                    if Task.isCancelled || shouldStop() { return .stop }
+                    if Task.isCancelled { return .stop }
                 }
                 return tokens.count >= maxTokens ? .stop : .more
             }

@@ -51,52 +51,13 @@ struct TranscriptTidier {
             }
             return parts.isEmpty ? "no-op" : parts.joined(separator: " ")
         }
-
-        /// Which characters actually changed, as `舊→新` pairs.
-        ///
-        /// Length alone cannot answer the question this feature exists for: a
-        /// homophone swap is exactly length-preserving (城市碼→程式碼 is 3→3), so
-        /// `in=54 out=54 repaired=1` is equally consistent with "fixed the term"
-        /// and "changed a comma". Aligning the two strings says which.
-        ///
-        /// Only positions that differ are logged, never the passage — the point
-        /// is to see whether the repair did its job, not to record what was said.
-        func changes(from original: String) -> String {
-            var before = Array(original), after = Array(text)
-            guard before != after else { return "identical" }
-
-            // Trim the common prefix and suffix, then report the span between.
-            //
-            // The first version compared position by position, which is only
-            // valid when nothing shifts — and a repair that deletes a space or
-            // adds a full stop shifts everything after it by one. A real repair
-            // that changed two characters was reported as twelve, in a chain
-            // where each character "became" its neighbour:
-            // `少→不 不→尊 尊→的 的→，`. That is an artifact of the comparison, not
-            // of the repair, and it made the log unreadable exactly when it was
-            // being read most carefully.
-            var head = 0
-            while head < before.count, head < after.count, before[head] == after[head] {
-                head += 1
-            }
-            before.removeFirst(head)
-            after.removeFirst(head)
-            var tail = 0
-            while tail < before.count, tail < after.count,
-                  before[before.count - 1 - tail] == after[after.count - 1 - tail] {
-                tail += 1
-            }
-            before.removeLast(tail)
-            after.removeLast(tail)
-            return "\(String(before))→\(String(after)) @\(head)"
-        }
     }
 
     /// Progress, 0…1, for a UI that cannot show a sentence counter any more.
     typealias ProgressHandler = @MainActor (Double) -> Void
 
     let repairer: PromptTextRepairer
-    let prepareModel: (@MainActor () async -> String?)?
+    let prepareModel: @MainActor () async -> String?
 
     /// Repair `text`, preserving its line structure.
     ///

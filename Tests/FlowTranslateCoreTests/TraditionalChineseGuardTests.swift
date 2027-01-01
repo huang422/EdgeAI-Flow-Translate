@@ -50,13 +50,8 @@ import Testing
 /// constantly: 碼, 幫, 謝, 嗎, 氣 were all absent, so "程式码" was never converted.
 @Suite struct SimplifiedDetectionTests {
 
-    /// The hand-written list `containsSimplified` used to consult.
-    ///
-    /// Lives here rather than in the shipping type, which is where it stayed for
-    /// a while after being retired: its only reader was this file, and leaving it
-    /// on `TraditionalChineseGuard` invited a future caller to reach for the
-    /// detector that missed 碼/幫/謝/嗎/氣.
-    static let retiredList: Set<Character> = [
+    /// Common characters that exist in Simplified only.
+    static let commonSimplified: Set<Character> = [
         "们", "这", "说", "对", "时", "会", "为", "发", "见", "论", "还", "现",
         "点", "让", "关", "开", "问", "间", "电", "视", "计", "认", "识", "记",
         "语", "请", "谈", "议", "从", "与", "网", "络", "结", "给", "统", "经",
@@ -66,9 +61,8 @@ import Testing
         "没", "么", "国", "个", "产", "业", "区", "员", "队", "决", "确", "题",
     ]
 
-    /// Everything the old list caught must still be caught.
-    @Test func theReplacementIsAStrictImprovement() {
-        let missed = Self.retiredList.filter { !TraditionalChineseGuard.isSimplifiedOnly($0) }
+    @Test func commonSimplifiedCharactersAreDetected() {
+        let missed = Self.commonSimplified.filter { !TraditionalChineseGuard.isSimplifiedOnly($0) }
         #expect(missed.isEmpty, "\(missed.sorted())")
     }
 
@@ -122,7 +116,6 @@ import Testing
         }
     }
 
-    /// The case from the field: a short dictated phrase the old list let through.
     @Test func aShortSimplifiedPhraseIsConverted() {
         #expect(TraditionalChineseGuard.normalizingScript("程式码") == "程式碼")
         #expect(TraditionalChineseGuard.normalizingScript("帮我看一下") == "幫我看一下")

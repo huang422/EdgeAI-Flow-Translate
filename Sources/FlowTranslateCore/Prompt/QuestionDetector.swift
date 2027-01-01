@@ -41,6 +41,67 @@ public enum QuestionDetector {
         return ChineseQuestionForms.contains(in: trimmed)
     }
 
+    /// Whether `sentence` asks for a change, alone or next to a question.
+    ///
+    /// Dictation separates clauses with commas only, so "修好 crash，看看哪個 commit
+    /// 造成的，然後補一個測試" is one sentence that both asks and instructs. A clause
+    /// counts as an order when it opens with an action verb and asks nothing.
+    static func asksForWork(_ sentence: String) -> Bool {
+        guard isQuestion(sentence) else { return true }
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Punctuated as a question, so its clauses are the question's own setup.
+        guard trimmed.last != "?", trimmed.last != "？" else { return false }
+        // Only "when" also introduces an order; after "why does it fail when I
+        // remove the cache, add a file" the commas are still the question's.
+        guard !openers.contains(where: { $0 != "when " && trimmed.hasPrefix($0) }) else { return false }
+
+        let clauses = trimmed.split { ",，;；".contains($0) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // "把快取拿掉，效能會不會變差" asks about the change; it does not order it.
+        let endsAsking = clauses.last.map { isQuestion($0) && !isHandedOver($0) } ?? false
+        return clauses.indices.contains { index in
+            let clause = clauses[index]
+            guard !isQuestion(clause), opens(clause, with: actionVerbs),
+                  !endsAsking || courtesies.contains(where: { clause.hasPrefix($0) })
+            else { return false }
+            // "加上重試還是改成同步" offers a choice; "加上重試，還是會失敗" tells what happened.
+            return !clauses[index...].prefix(2).contains { $0.contains("還是") && !isHandedOver($0) }
+        }
+    }
+
+    private static func opens(_ clause: String, with verbs: [String]) -> Bool {
+        var rest = Substring(clause)
+        while let lead = (courtesies + connectives).first(where: { rest.hasPrefix($0) }) {
+            rest = rest.dropFirst(lead.count).drop(while: \.isWhitespace)
+        }
+        return verbs.contains { rest.hasPrefix($0) }
+    }
+
+    /// A question the agent is told to look into or report on, not one put to it:
+    /// "看看哪個 commit 造成的", "有什麼問題再跟我說".
+    private static func isHandedOver(_ clause: String) -> Bool {
+        opens(clause, with: lookUpVerbs) || reportPhrases.contains { clause.contains($0) }
+    }
+
+    static let courtesies = ["麻煩你", "麻煩", "請你", "請", "可以幫我", "幫我", "please "]
+
+    static let connectives = [
+        "然後", "順便", "最後", "再", "and ", "then ", "also ", "finally ",
+    ]
+
+    static let actionVerbs = [
+        "修", "補", "加上", "加入", "新增", "刪", "移除", "重構", "把", "改成", "改用",
+        "更新", "實作", "寫", "建立",
+        "fix ", "add ", "remove ", "delete ", "refactor ", "rename ", "update ",
+        "change ", "replace ", "implement ", "write ", "create ",
+    ]
+
+    static let lookUpVerbs = [
+        "看", "查", "找", "說明", "解釋", "列出", "確認", "檢查", "分析", "評估",
+    ]
+
+    static let reportPhrases = ["跟我說", "告訴我", "問我", "給我", "讓我知道"]
+
     /// English interrogatives and advice-seeking openers.
     ///
     /// Prefix-matched, and each carries its trailing space so `whats` inside a

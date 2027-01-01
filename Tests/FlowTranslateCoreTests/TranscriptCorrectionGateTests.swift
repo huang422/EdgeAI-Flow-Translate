@@ -127,11 +127,8 @@ import Testing
 
 /// Chinese numerals are words, not numbers.
 ///
-/// `Character.isNumber` is true for 一/十/百, so every ordinary Chinese sentence
-/// looked like it contained digits and almost every Chinese repair was rejected
-/// as "the numbers changed". Seen in the field as
-/// `fallback=numberInvented rejected=numberChanged [identical]` on a 13-character
-/// passage containing no digit at all.
+/// `Character.isNumber` is true for 一/十/百, so by that test every ordinary Chinese
+/// sentence contains digits, and almost every repair changes "the numbers".
 @Suite struct ChineseNumeralTests {
 
     @Test(arguments: ["幫我看一下", "第一個檔案", "十分重要", "兩三個問題"])
@@ -144,8 +141,7 @@ import Testing
             == ["3", "30"])
     }
 
-    /// The repair this used to reject.
-    @Test func aChineseRepairIsNoLongerRejectedAsANumberChange() {
+    @Test func aChineseRepairIsNotRejectedAsANumberChange() {
         let spoken = "幫我看一下這段城市碼"
         let fixed = "幫我看一下這段程式碼。"
         #expect(PassageRepairGate.rejection(original: spoken, corrected: fixed) == nil,

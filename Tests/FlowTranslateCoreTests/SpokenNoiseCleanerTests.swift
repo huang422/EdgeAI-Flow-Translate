@@ -116,6 +116,17 @@ struct RequestOutlineTests {
             == "First thing. Second thing.\nThird thing.")
     }
 
+    /// Full-width punctuation carries its own space, so Chinese sentences join flush.
+    @Test(arguments: [
+        "我們先修字幕。再改設定。最後跑測試。",
+        "不要動到 public API. 再改設定。",
+    ])
+    func sentencesRejoinTheWayTheirScriptWritesThem(_ line: String) {
+        let outline = RequestOutline(line)
+        #expect(outline.sentences.count > 1)
+        #expect(outline.rejoined(with: outline.sentences) == line)
+    }
+
     @Test("a blank line between paragraphs is content")
     func blankLinesSurvive() {
         let outline = RequestOutline("Alpha\n\nBeta")
@@ -174,3 +185,26 @@ struct RequestOutlineTests {
     }
 }
 
+/// A space before "." is stray only when the dot ends something.
+@Suite("Names that start with a dot")
+struct DotNameTests {
+
+    @Test(arguments: [
+        "add .env to .gitignore", "cat ./foo", "cat ../bar", "use .NET 9", "wait .5 seconds",
+        "run git add . then commit", "run git add .", "cd .. and look", "cp a.txt ., then test",
+    ])
+    func theCleanerKeepsTheSpace(_ text: String) {
+        #expect(SpokenNoiseCleaner().cleanup(text) == text)
+    }
+
+    @Test("a space stranded by a removed filler still goes")
+    func strandedSpacesAreStillRemoved() {
+        let cleaner = SpokenNoiseCleaner()
+        #expect(cleaner.cleanup("hello um , world") == "hello, world")
+        #expect(cleaner.cleanup("add a retry um .") == "add a retry.")
+        #expect(cleaner.cleanup("加一個 retry 嗯.") == "加一個 retry.")
+        #expect(cleaner.cleanup("加一個 retry 嗯 .") == "加一個 retry.")
+        #expect(cleaner.cleanup("加上重試 。然後測試") == "加上重試。然後測試")
+        #expect(cleaner.cleanup("加上重試 嗯 ,然後測試") == "加上重試,然後測試")
+    }
+}

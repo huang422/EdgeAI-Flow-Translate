@@ -20,7 +20,7 @@ final class RulebookRepairTests: XCTestCase {
     func testTheBundledRulebookIsClean() {
         // If this fails, the repair has nothing correct to repair *towards*.
         XCTAssertEqual(PromptStdlib.all.validationErrors(), [])
-        XCTAssertTrue(PromptStdlib.all.invalidRuleIDs.isEmpty)
+        XCTAssertTrue(PromptStdlib.all.validation().invalidRuleIDs.isEmpty)
     }
 
     func testDeadPhrasingIsReplacedByTheBundledWording() {
@@ -71,18 +71,25 @@ final class RulebookRepairTests: XCTestCase {
         rule.source = ""
         let book = PromptRulebook(rules: [rule])
         XCTAssertFalse(book.validationErrors().isEmpty)
-        XCTAssertFalse(book.issuesAreRepairable)
+        XCTAssertFalse(book.validation().isRepairable)
+    }
+
+    func testADuplicateSymbolIsNotRepairable() {
+        // The repair only replaces phrasings, so Fix would change nothing here.
+        let rule = PromptStdlib.all.rule(for: "MIN_DIFF")!
+        XCTAssertFalse(PromptRulebook(rules: [rule, rule]).validation().isRepairable)
+        XCTAssertFalse(PromptRulebook(rules: [rule, rule, staleRule()]).validation().isRepairable)
     }
 
     func testRepairableIssuesAreOffered() {
-        XCTAssertTrue(PromptRulebook(rules: [staleRule()]).issuesAreRepairable)
+        XCTAssertTrue(PromptRulebook(rules: [staleRule()]).validation().isRepairable)
     }
 
     func testInvalidRuleIDsNamesOnlyTheOffenders() {
         let good = PromptStdlib.all.rule(for: "MIN_DIFF")!
         let bad = staleRule()
         let book = PromptRulebook(rules: [good, bad])
-        XCTAssertEqual(book.invalidRuleIDs, [bad.id])
+        XCTAssertEqual(book.validation().invalidRuleIDs, [bad.id])
     }
 }
 

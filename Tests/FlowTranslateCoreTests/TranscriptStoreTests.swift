@@ -14,14 +14,11 @@ import Foundation
         )
     }
 
-    @Test func appendAndObserve() {
+    @Test func appendKeepsTheSentence() {
         let store = InMemoryTranscriptStore()
-        var changes = 0
-        store.onChange = { changes += 1 }
         let session = store.beginSession(settings: .default)
         store.append(makeSegment(session, index: 0, text: "hello"))
-        #expect(store.segments.count == 1)
-        #expect(changes >= 2) // beginSession + append
+        #expect(store.segments.map(\.sourceText) == ["hello"])
     }
 
     @Test func updateTranslation() {
@@ -44,14 +41,25 @@ import Foundation
         #expect(store.segments.first?.sourceText == "we run it on Kubernetes")
     }
 
+    @Test func aLateSpeakerNameReachesItsSentence() {
+        let store = InMemoryTranscriptStore()
+        let session = store.beginSession(settings: .default)
+        let segments = ["hello", "hi"].enumerated().map { makeSegment(session, index: $0, text: $1) }
+        segments.forEach(store.append)
+        store.updateSpeaker(segmentId: segments[0].id, label: "Claude Mango")
+        #expect(store.segments.map(\.speakerLabel) == ["Claude Mango", nil])
+    }
+
     @Test func updatesForUnknownSegmentsAreIgnored() {
         let store = InMemoryTranscriptStore()
         let session = store.beginSession(settings: .default)
         store.append(makeSegment(session, index: 0, text: "hello"))
         store.updateSourceText(segmentId: UUID(), corrected: "should not land")
         store.updateTranslation(segmentId: UUID(), translated: "should not land")
+        store.updateSpeaker(segmentId: UUID(), label: "should not land")
         #expect(store.segments.first?.sourceText == "hello")
         #expect(store.segments.first?.translatedText == nil)
+        #expect(store.segments.first?.speakerLabel == nil)
     }
 
     @Test func endSessionSetsEndedAt() {

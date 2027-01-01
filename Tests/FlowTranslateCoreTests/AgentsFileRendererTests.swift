@@ -74,7 +74,7 @@ import Testing
     @Test func creatingFromNothingProducesAValidFile() {
         let created = AgentsFileRenderer.merge(book, into: nil)
         #expect(created.hasPrefix("# AGENTS.md"))
-        #expect(AgentsFileRenderer.containsManagedBlock(created))
+        #expect(created.contains(AgentsFileRenderer.startMarker))
 
         let fromBlank = AgentsFileRenderer.merge(book, into: "   \n  ")
         #expect(fromBlank.hasPrefix("# AGENTS.md"))
@@ -118,11 +118,5 @@ import Testing
                        source: "test", paths: ["**/*.swift"]),
         ])
         #expect(AgentsFileRenderer.merge(scoped, into: nil).contains("SWIFT_STYLE") == false)
-    }
-
-    // MARK: - Bridge
-
-    @Test func claudeBridgeImportsAgentsFile() {
-        #expect(AgentsFileRenderer.claudeBridge.hasPrefix("@AGENTS.md"))
     }
 }

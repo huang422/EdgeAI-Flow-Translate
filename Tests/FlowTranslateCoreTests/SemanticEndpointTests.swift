@@ -67,9 +67,8 @@ import Testing
 }
 
 @Suite struct EndpointerGraceTests {
-    private func cfg(minSpeech: Double = 0.3, maxSpeech: Double = 8,
-                     grace: Int = 1) -> EndpointerConfig {
-        EndpointerConfig(minSpeech: minSpeech, maxSpeech: maxSpeech, maxGraceEndings: grace)
+    private func cfg(minSpeech: Double = 0.3, grace: Int = 1) -> EndpointerConfig {
+        EndpointerConfig(minSpeech: minSpeech, maxGraceEndings: grace)
     }
 
     /// A VAD endpoint on an unfinished sentence is deferred once, then the next
@@ -111,18 +110,6 @@ import Testing
         var e = Endpointer(config: cfg())
         _ = e.process(speechStarted: true, speechEnded: false, dt: 0.1)
         let events = e.process(speechStarted: false, speechEnded: true, partial: "Yes.", dt: 0.05)
-        #expect(events == [.finalize])
-    }
-
-    /// The wall-clock cap still fires during a grace hold (a non-stop talker
-    /// can't keep the line open forever).
-    @Test func maxSpeechCapStillAppliesAfterGrace() {
-        var e = Endpointer(config: cfg(maxSpeech: 2))
-        _ = e.process(speechStarted: true, speechEnded: false, dt: 0.5)
-        _ = e.process(speechStarted: false, speechEnded: true,
-                      partial: "We need to", dt: 0.1)   // deferred
-        let events = e.process(speechStarted: false, speechEnded: false,
-                               partial: "We need to", dt: 2.0)   // blows past the cap
         #expect(events == [.finalize])
     }
 

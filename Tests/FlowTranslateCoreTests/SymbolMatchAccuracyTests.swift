@@ -65,16 +65,11 @@ import Testing
     @Test("an ambiguous sentence compresses to nothing rather than to a guess")
     func ambiguityIsNotGuessed() {
         // Names both SOLVE_DONT_DEFER ("不要留 TODO") and NO_PARTIAL_WORK
-        // ("不要留半成品") exactly, and scored 1.00 against each. It used to
-        // resolve to whichever came first in the stdlib.
+        // ("不要留半成品") exactly, and scores 1.00 against each.
         #expect(symbol(for: "不要留 TODO 或半成品") == nil)
     }
 
-    /// The counter-intuitive rules were exempt from compression entirely, which
-    /// is why "上網搜尋" never came back as a symbol however often it was asked
-    /// for. They compress to a bare symbol like every other rule now — the
-    /// reason lives in the rules file, not in each prompt.
-    @Test("a counter-intuitive rule compresses to a bare symbol")
+    @Test("a counter-intuitive rule phrased in Chinese compresses to a bare symbol")
     func counterIntuitiveCompresses() {
         let ir = PromptIR(goal: "改善壓縮率", constraints: ["先上網搜尋最佳做法"])
         let compressed = SymbolCompressor.compress(
@@ -87,10 +82,9 @@ import Testing
 
 /// Where a directive has to be for the compressor to see it.
 ///
-/// The second reason "上網搜尋" never came back as a symbol, independent of the
-/// rulebook being stale: only `constraints`, `out_of_scope` and `done_when` are
-/// ever rewritten, and "先上網搜尋目前最佳實作方式" is phrased as a step — so the
-/// compiler files it under `steps`, where no rulebook change could ever reach it.
+/// Only `constraints`, `out_of_scope` and `done_when` are ever rewritten, and
+/// "先上網搜尋目前最佳實作方式" is phrased as a step — so the compiler files it under
+/// `steps`, and it has to be hoisted out of there first.
 @Suite struct WorkflowHoistTests {
 
     private func render(_ ir: PromptIR) -> String {
@@ -168,10 +162,7 @@ import Testing
 
 /// Rule wording follows the prompt's language — including the reason.
 ///
-/// The eleven counter-intuitive rules used to be spelled out in full, in their
-/// `zhHant` wording. Compressing them to `SYMBOL — reason` was a token win that
-/// quietly introduced English into every Chinese prompt carrying one, because
-/// `rationale` was the only piece of rule wording with no Chinese form.
+/// Without a Chinese `rationale`, every reason in a Chinese rules file is English.
 @Suite struct ChineseRationaleTests {
 
     /// Enforced for the whole rulebook, not just the rules that exist today.

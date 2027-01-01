@@ -3,11 +3,9 @@ import Foundation
 /// Carries the last known speaker across an utterance the diarizer could not
 /// label.
 ///
-/// **The gap this closes.** `SpeakerTurnAligner` falls back to the previous label
-/// only *within* one utterance. When pyannote returns no usable turn for the
-/// whole utterance the label was dropped entirely — and that happens by design
-/// for anything under `minSpeechDuration: 1.0`, so every "對", "OK", "沒問題" lost
-/// its name. In a conversation that reads as the feature failing at random.
+/// **The gap this closes.** pyannote returns no usable turn by design for anything
+/// under `minSpeechDuration: 1.0`, so every "對", "OK", "沒問題" would lose its
+/// name. In a conversation that reads as the feature failing at random.
 ///
 /// **Why inheriting is safe here and only here.** Two bounds, both required:
 ///
@@ -63,12 +61,5 @@ public struct SpeakerContinuity: Sendable, Equatable {
         // instead of ageing out against the last *diarized* utterance.
         lastEnd = end
         return lastLabel
-    }
-
-    /// Forget the previous speaker. Called when the pipeline resets, so a new
-    /// meeting never inherits the last one's name.
-    public mutating func reset() {
-        lastLabel = nil
-        lastEnd = -.greatestFiniteMagnitude
     }
 }

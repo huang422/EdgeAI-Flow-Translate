@@ -187,11 +187,11 @@ public enum PromptOptimizer {
         return result
     }
 
-    /// A bullet does not need a full stop. Question marks and ellipses stay —
-    /// they change how the line reads.
+    /// A bullet does not need a full stop. Question marks, ellipses and a dot on its
+    /// own ("git add .") stay — they change how the line reads.
     static func stripTerminalPeriod(_ text: String) -> String {
         guard let last = text.last, last == "." || last == "。" else { return text }
-        guard !text.hasSuffix("..") else { return text }
+        guard !text.hasSuffix(".."), !text.hasSuffix(" .") else { return text }
         return String(text.dropLast())
     }
 
@@ -376,7 +376,7 @@ public enum PromptOptimizer {
             guard let term = vagueTerms.first(where: { lowered.contains($0) }) else { return nil }
             return LintFinding(
                 rule: .vagueAcceptance,
-                message: "「\(term)」無法驗證。改成可檢查的條件，例如某個指令要通過、某個檔案要存在。",
+                message: "「\(term)」無法檢查，請寫出要通過的指令或要有的檔案 Cannot be checked. Name a command that must pass or a file that must exist.",
                 offending: text,
                 action: .advisory
             )
@@ -396,7 +396,7 @@ public enum PromptOptimizer {
             guard !text.contains("/"), !text.contains(".md") else { return nil }
             return LintFinding(
                 rule: .unlocatableReference,
-                message: "指涉了無法定位的文件。給 repo 相對路徑，Claude 才讀得到——而且比貼內容省 token。",
+                message: "看不出是哪份文件，請寫出專案內的路徑 Which document? Give its path in the project.",
                 offending: text,
                 action: .advisory
             )
@@ -417,7 +417,7 @@ public enum PromptOptimizer {
                 else { continue }
                 findings.append(LintFinding(
                     rule: .contradictoryConstraints,
-                    message: "與「\(second)」互相矛盾。Claude 會任選一條——請自行裁決保留哪個。",
+                    message: "與「\(second)」互相矛盾，請刪掉其中一條 These two contradict each other. Remove one.",
                     offending: first,
                     action: .advisory
                 ))
@@ -446,19 +446,12 @@ public enum PromptOptimizer {
         }
     }
 
-    /// Every linted string, including the goal.
-    ///
-    /// Including the goal: it is the most load-bearing field in the IR, and
-    /// excluding it leaves `CRITICAL:` and "think step by step" — the exact
-    /// wording the linter exists to remove — surviving in the one place it matters
-    /// most.
     /// Apply every mechanical fix, repeatedly, until nothing is left to fix.
     ///
     /// One pass is not enough. Findings are computed against a single snapshot,
-    /// and each application invalidates the `text` the others were matched on —
-    /// so a goal reading "CRITICAL: think step by step and …" had the emphasis
-    /// marker stripped and the chain-of-thought request left behind, because by
-    /// the time that finding was applied its target string no longer existed.
+    /// and each application invalidates the `text` the others were matched on: in
+    /// "CRITICAL: think step by step and …", stripping the emphasis marker changes
+    /// the string that the chain-of-thought finding points to.
     ///
     /// Bounded rather than `while`: each round must remove something to continue,
     /// but a bound makes termination a property of this function rather than of

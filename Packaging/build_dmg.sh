@@ -31,9 +31,9 @@ mkdir -p "$EXPORT_DIR"
 cp -R "$APP_PATH" "$EXPORT_DIR/"
 ln -sf /Applications "$EXPORT_DIR/Applications"
 
-# Sign the STAGED app BEFORE packaging (the DMG snapshots its contents — signing
-# afterwards used to ship an ad-hoc app inside a "signed" DMG and notarization
-# always failed). Runs only when a Developer ID is configured.
+# Sign the STAGED app BEFORE packaging: the DMG snapshots its contents, so signing
+# afterwards would leave an ad-hoc app inside a signed DMG, which notarization
+# rejects. Runs only when a Developer ID is configured.
 if [ -n "${DEVELOPER_ID_APP:-}" ]; then
     echo "==> Signing staged app with Developer ID"
     bash Packaging/sign_app.sh "$EXPORT_DIR/${APP_NAME}.app"

@@ -48,42 +48,70 @@ private struct SummaryHarness: View {
 // INSERT: preferenceKeys
 @MainActor private final class FinalizationOverlay { let model = OverlayModel() }
 @MainActor private final class FinalizationHarness {
-  var lastInterimAudioTime: [AudioSourceType: TimeInterval] = [:]
-  var utteranceIds: [AudioSourceType: UUID] = [:]
-  var interimBySource: [AudioSourceType: String] = [:]
+  var openSentences: [AudioSourceType: (id: UUID, text: String)] = [:]
   var interimArbiter = InterimSourceArbiter(holdInterval: 1)
   var currentSession: Session?
   let cleaner = BasicTextCleaner()
+  var liveSentence: UUID?
+  var currentInterimSource = AudioSourceType.system
+  var interimText = ""
   var interimChinese = ""
+  var sentInterimText = ""
+  private var currentInterimId: UUID?
+  private var pendingInterimText: String?
+  private var lastInterimTranslateAt = Date.distantPast
+  private var interimThrottleTask: Task<Void, Never>?
+  private var interimInFlight = false
+  private let interimTranslateInterval = 0.2
+  private var interimZhStable = PrefixStableText()
+  private var awaitingApple: [UUID: AppleRequest] = [:]
+  private let translationMethod = TranslationMethod.apple
+  private enum TranslationMethod { case apple }
+  private let mlxContext = BilingualContextBuffer(capacity: 1)
   let overlay = FinalizationOverlay()
   var settings = CaptionSettings.default
   var lines: [CaptionLine] = []
+  var follow = TranscriptFollow()
   let store = InMemoryTranscriptStore()
   let translation = TranslationService()
   var segmentIndex = 0
-  var currentOverlayId: UUID?
   private var speakerNamer = SpeakerNamer()
   init() {
     currentSession = store.beginSession(settings: settings)
-    translation.onResult = { [weak self] id, text in
-      guard let self else { return }
-      if let index = self.lines.firstIndex(where: { $0.id == id }) {
-        self.lines[index].chinese = text
-      }
-      self.store.updateTranslation(segmentId: id, translated: text)
-      self.overlay.model.applyTranslation(key: id, text: text)
-    }
+    translation.setRoute(TranslationRoute(system: "en", target: "zh-Hant"))
+    translation.onResult = { [weak self] in self?.applyTranslation(id: $0, chinese: $1, stage: $2) }
+    translation.onFailure = { [weak self] in self?.translationFailed(id: $0) }
   }
-  func clearDisplayedInterim() { interimChinese = "" }
-  func promoteNextInterim(_ source: AudioSourceType?) {}
   func enqueueCorrection(id: UUID, text: String) {}
-  func translateSentence(id: UUID, text: String) { translation.translate(id: id, text: text) }
+  func translateSentence(id: UUID, text: String, liveIsTooLong: Bool) {
+    awaitingApple[id] = AppleRequest(liveIsTooLong: liveIsTooLong)
+    translation.translateSentence(id: id, text: text)
+  }
   func speakerName(for rawLabel: String?, source: AudioSourceType) -> SpeakerName? {
     guard let rawLabel else { return nil }
     return speakerNamer.name(for: "\(source.rawValue)#\(rawLabel)")
   }
-  func finalize(_ segment: ASRSegment) { handleFinalized(segment) }
-  // INSERT: handleFinalized
+  func live(_ id: UUID, _ text: String, _ source: AudioSourceType = .system) {
+    handleInterim(id: id, text: text, source: source)
+  }
+  func finish(_ id: UUID, _ text: String, _ source: AudioSourceType = .system) {
+    handleFinalized(ASRSegment(id: id, text: text, source: source, startTime: 12, endTime: 18))
+  }
+  func name(_ id: UUID, _ label: String, _ source: AudioSourceType = .system) {
+    handleSpeaker(id: id, label: label, source: source)
+  }
+  func answer(_ id: UUID, _ text: String, _ stage: TranslationService.Stage) {
+    applyTranslation(id: id, chinese: text, stage: stage)
+  }
+  /// The translation on the overlay, in the window and in the file.
+  func shown(_ id: UUID) -> [String?] {
+    [overlay.model.band.line(id)?.chinese, lines.first { $0.id == id }?.chinese,
+     store.segments.first { $0.id == id }?.translatedText]
+  }
+  func pause(_ source: AudioSourceType) {
+    promoteNextInterim(interimArbiter.end(source, at: Date().timeIntervalSinceReferenceDate))
+  }
+  // INSERT: caption events
 }
 
 private func pump(_ seconds: Double) async {
@@ -103,10 +131,71 @@ private func check(_ ok: Bool, _ message: String) {
   print("\(ok ? "PASS":"FAIL") \(message)")
   if !ok { failed += 1 }
 }
+private extension CaptionBandState {
+  func line(_ id: UUID) -> BandLine? { visibleLines(showInterim: true).first { $0.id == id } }
+}
+/// What a reader sees while the fast draft and the accurate translation of a sentence arrive.
+@MainActor private func checkTranslationStages() async {
+  let vm = FinalizationHarness()
+  func sentence(live: String, _ text: String) -> UUID {
+    let id = UUID()
+    vm.live(id, live)
+    vm.interimChinese = "即時"
+    vm.sentInterimText = live
+    vm.overlay.model.applyInterimTranslation(id: id, text: "即時")
+    vm.finish(id, text)
+    return id
+  }
+  let text = "We moved the launch to Friday."
+  var id = sentence(live: "We moved the launch", text)
+  vm.answer(id, "草稿", .draft)
+  let waiting = vm.shown(id)
+  vm.answer(id, "定稿", .final)
+  check(waiting == ["即時", "即時", "草稿"] && vm.shown(id) == ["定稿", "定稿", "定稿"],
+    "a draft is stored at once, and the wording on screen changes once")
+  id = sentence(live: text + " It gives us", text)
+  vm.answer(id, "草稿", .draft)
+  let early = vm.shown(id)
+  vm.answer(id, "定稿", .final)
+  check(early == ["草稿", "草稿", "草稿"] && vm.shown(id) == ["定稿", "定稿", "定稿"],
+    "a sentence that gave words away shows its draft at once")
+  id = sentence(live: "We moved the launch", text)
+  vm.answer(id, "草稿", .draft)
+  await pump(2.3)
+  let before = vm.shown(id)
+  await pump(0.5)
+  let after = vm.shown(id)
+  vm.answer(id, "定稿", .final)
+  check(before == ["即時", "即時", "草稿"] && after == ["草稿", "草稿", "草稿"]
+    && vm.shown(id) == ["草稿", "定稿", "定稿"],
+    "without an accurate text the draft is shown after 2.5 s, and a later one leaves the overlay alone")
+
+  var fails = true, asked = 0
+  let host = Task { @MainActor in
+    await vm.translation.serve(.system, of: vm.translation.route!) { text in
+      asked += 1
+      if fails { throw CancellationError() }
+      return "即時翻譯：" + text
+    }
+  }
+  await pump(0.03)
+  let open = UUID()
+  vm.live(open, "We moved the launch to")
+  await pump(0.3)
+  let failed = asked > 0 && vm.shown(open)[0] == nil
+  fails = false
+  vm.live(open, "We moved the launch to Friday because")
+  await pump(0.3)
+  check(failed && vm.shown(open)[0]?.hasPrefix("即時翻譯：We moved") == true,
+    "live translation goes on after a failed request")
+  host.cancel()
+  await host.value
+}
 @MainActor private func runChecks() async {
   await checkSettingsLayout()
   await checkSettingsSheet()
   await checkSelectiveReset()
+  await CaptureViewModel.checkStoppedCapture()
   let capture = FixtureCapture()
   let vm = CaptureViewModel(router: AudioRouter(capturerFactory: { _ in capture }))
   let enabling = Task { try await vm.router.enable(.system) }
@@ -126,52 +215,38 @@ private func check(_ ok: Bool, _ message: String) {
 
     let id = UUID()
     var band = CaptionBandState()
-    band.interim(utteranceId: id, source: .system, english: "Ready? Yes, we are.",
-                 chinese: nil, expectsTranslation: false)
     func overlaySize(_ line: BandLine, fontSize: Double) -> CGSize {
       hosted(BandLineView(line: line, fontSize: fontSize, primaryOnTop: .original,
                          showSecond: false, showSpeakerSlot: true, reduceMotion: true)
         .frame(width: 580), width: 580, height: 200).fittingSize
     }
-    let before = overlaySize(band.slot!, fontSize: 16)
-    band.addPresentedSpeakerGroup(utteranceId: id, key: UUID(), original: "Ready?",
-                                  speaker: names[0], isLast: false)
-    band.addPresentedSpeakerGroup(utteranceId: id, key: UUID(), original: "Yes, we are.",
-                                  speaker: names[1], isLast: true)
-    let after = overlaySize(band.slot!, fontSize: 16)
-    check(before == after && band.slot?.originalSpeakerLabels == [0: names[0], 1: names[1]],
-      "late second speaker occupies the reserved name column without resizing the subtitle rows")
+    band.commit(id: id, source: .system, english: "Yes, we are.", expectsTranslation: false)
+    let before = overlaySize(band.committed[0], fontSize: 12)
+    band.setSpeaker(id: id, label: names[1])
+    let after = overlaySize(band.committed[0], fontSize: 12)
+    check(before == after && band.committed[0].speakerLabel == names[1],
+      "a late speaker name fills its reserved column without resizing the subtitle")
   }
   for source in [AudioSourceType.system, .microphone] {
     let vm = FinalizationHarness()
     let paragraph = "First sentence. Second sentence. Third sentence."
     let translated = "第一句完整翻譯。第二句完整翻譯。第三句完整翻譯，含尾端。"
     let uid = UUID()
-    vm.utteranceIds[source] = uid
-    vm.interimArbiter.interim(from: source, at: Date().timeIntervalSinceReferenceDate)
-    vm.interimChinese = translated
     vm.overlay.model.historyLineCount = 1
-    vm.overlay.model.applyInterim(
-      utteranceId: uid, source: source, english: paragraph, chinese: translated,
-      expectsTranslation: true)
-    let pair = vm.translation.languagePair
-    let stream = vm.translation.makeStream(for: pair)
+    vm.live(uid, paragraph, source)
+    vm.interimChinese = translated
+    vm.overlay.model.applyInterimTranslation(id: uid, text: translated)
     var calls = 0
     let host = Task { @MainActor in
-      for await request in stream {
-        if let cached = vm.translation.cachedTranslation(for: request) {
-          vm.translation.complete(request, translation: cached, from: pair)
-          continue
-        }
+      await vm.translation.serve(.system, of: vm.translation.route!) { _ in
         calls += 1
-        vm.translation.complete(request, translation: translated, from: pair)
+        return translated
       }
     }
-    vm.translation.translate(id: UUID(), text: paragraph)
     await pump(0.03)
-    vm.finalize(
-      ASRSegment(
-        text: paragraph, source: source, startTime: 12, endTime: 18, speakerLabel: "Speaker 1"))
+    _ = vm.translation.translateLive(id: UUID(), text: paragraph)
+    await pump(0.03)
+    vm.finish(uid, paragraph, source)
     await pump(0.03)
     let finalized = vm.overlay.model.band.visibleSlot
     check(calls == 1, "three-sentence paragraph reuses its one completed translation (\(source))")
@@ -184,9 +259,7 @@ private func check(_ ok: Bool, _ message: String) {
         && vm.store.segments[0].translatedText == translated && vm.store.segments[0].startTime == 12
         && vm.store.segments[0].endTime == 18 && vm.store.segments[0].source == source,
       "transcript keeps every sentence, source, full translation and original times (\(source))")
-    vm.overlay.model.applyInterim(
-      utteranceId: UUID(), source: source, english: "Next paragraph.", chinese: nil,
-      expectsTranslation: true)
+    vm.live(UUID(), "Next paragraph.", source)
     check(
       vm.overlay.model.band.visibleCommitted.last == finalized,
       "next paragraph rolls the complete bilingual block into history (\(source))")
@@ -195,49 +268,42 @@ private func check(_ ok: Bool, _ message: String) {
   }
   do {
     let vm = FinalizationHarness()
-    let source = AudioSourceType.system
-    let first = UUID()
-    let next = UUID()
     vm.settings.secondCaptionEnabled = false
-    vm.utteranceIds[source] = next
-    vm.lastInterimAudioTime[source] = 8
-    vm.interimArbiter.interim(from: source, at: Date().timeIntervalSinceReferenceDate)
-    vm.overlay.model.applyInterim(utteranceId: first, source: source, english: "We have a plan.",
-                                  chinese: nil, expectsTranslation: false)
-    vm.overlay.model.applyInterim(utteranceId: first, source: source, english: "We have a plan. Is it ready?",
-                                  chinese: nil, expectsTranslation: false)
-    let original = vm.overlay.model.band.slot?.originalRows.rows
-    vm.overlay.model.applyInterim(utteranceId: next, source: source, english: "Yes",
-                                  chinese: nil, expectsTranslation: false)
-    vm.finalize(ASRSegment(text: "We had a plan. Is it ready?", source: source, startTime: 1,
-                           endTime: 5, speakerLabel: "Speaker 1", utteranceEndTime: 6, utteranceId: first))
-    check(original == ["We have a plan.", "Is it ready?"]
-      && vm.overlay.model.band.line(for: first)?.originalRows.rows == original
-      && vm.overlay.model.band.line(for: first)?.speakerLabel != nil
-      && vm.overlay.model.band.slot?.id == next && vm.overlay.model.band.slot?.english == "Yes"
-      && vm.store.segments.first?.sourceText == "We had a plan. Is it ready?",
-      "late speaker analysis adds a label while the new speaker keeps streaming and old rows stay fixed")
+    let first = UUID(), next = UUID()
+    vm.live(first, "so um we moved the launch it gives")
+    let shown = vm.overlay.model.band.slot?.english
+    vm.finish(first, "so um we moved the launch")
+    vm.live(next, "it gives us")
+    let rows = vm.overlay.model.band.visibleLines(showInterim: true).map(\.originalRows.rows)
+    vm.name(first, "Speaker 1")
+    check(shown == "so we moved the launch it gives" && rows == [["so we moved the launch"], ["it gives us"]]
+      && vm.overlay.model.band.visibleLines(showInterim: true).map(\.originalRows.rows) == rows
+      && vm.overlay.model.band.committed.first?.speakerLabel != nil
+      && vm.lines.map(\.speakerLabel) == vm.store.segments.map(\.speakerLabel)
+      && vm.lines.first?.speakerLabel != nil && vm.store.segments.first?.sourceText == "so we moved the launch",
+      "finished words stay in place, the rest starts the next line, and a late name moves nothing")
   }
+  await checkTranslationStages()
   do {
     let vm = FinalizationHarness()
-    let source = AudioSourceType.system
-    let uid = UUID()
-    vm.utteranceIds[source] = uid
-    vm.lastInterimAudioTime[source] = 7
-    vm.interimArbiter.interim(from: source, at: Date().timeIntervalSinceReferenceDate)
-    vm.interimChinese = "整段的暫定翻譯。"
-    vm.overlay.model.applyInterim(utteranceId: uid, source: source, english: "Hello and welcome",
-      chinese: vm.interimChinese, expectsTranslation: true)
-    vm.finalize(ASRSegment(text: "Hello.", source: source, startTime: 2, endTime: 4,
-      speakerLabel: "Speaker 1", utteranceEndTime: 7.1, position: .earlierGroup, utteranceId: uid))
-    check(vm.overlay.model.band.visibleSlot?.id == uid && vm.utteranceIds[source] == uid,
-      "earlier speaker group leaves the shared partial in place")
-    vm.finalize(ASRSegment(text: "Welcome.", source: source, startTime: 5, endTime: 6,
-      speakerLabel: "Speaker 2", utteranceEndTime: 7.1, position: .lastGroup, utteranceId: uid))
-    check(vm.overlay.model.band.visibleSlot == nil && vm.utteranceIds[source] == nil
-      && vm.lines.map(\.chinese) == [nil, nil]
-      && vm.store.segments.map(\.endTime) == [4, 6],
-      "last group retires the partial without reusing its translation or changing export times")
+    vm.settings.secondCaptionEnabled = false
+    let system = UUID(), other = UUID(), reply = UUID()
+    vm.live(system, "We should move the")
+    vm.live(other, "Sounds good to", .microphone)
+    vm.finish(other, "Sounds good to me.", .microphone)
+    vm.live(reply, "When is", .microphone)
+    let during = vm.overlay.model.band.visibleLines(showInterim: true).map(\.english)
+    vm.finish(system, "We should move the launch.")
+    check(during == ["Sounds good to me.", "We should move the"] && vm.interimText.isEmpty
+      && vm.overlay.model.band.slot?.id == system,
+      "a sentence of the background source goes above the live one, which stays")
+    vm.pause(.system)
+    check(vm.interimText == "When is" && vm.overlay.model.band.slot?.id == reply
+      && vm.lines.map(\.english) == ["Sounds good to me.", "We should move the launch."],
+      "only a pause hands the live line to the other source")
+    vm.finish(reply, "um", .microphone)
+    check(vm.overlay.model.band.slot == nil && vm.lines.count == 2 && vm.interimText.isEmpty,
+      "a sentence of fillers leaves no line behind")
   }
   for size in [
     CGSize(width: 1120, height: 820), CGSize(width: 940, height: 620),
@@ -294,17 +360,16 @@ private func check(_ ok: Bool, _ message: String) {
   await pump(0.25)
   let first = UUID()
   model.applyInterim(
-    utteranceId: first, source: .system, english: "First paragraph.", chinese: "第一段。",
+    id: first, source: .system, english: "First paragraph.", chinese: "第一段。",
     expectsTranslation: true)
   await pump(0.15)
   overlay.rootView = OverlayRootView(model: model, actions: OverlayActions())
   overlay.layoutSubtreeIfNeeded()
   let sizeBefore = overlay.fittingSize
   model.applyCommit(
-    utteranceId: first, source: .system, sentences: [(first, "First paragraph.")],
-    expectsTranslation: true)
+    id: first, source: .system, english: "First paragraph.", expectsTranslation: true)
   model.applyInterim(
-    utteranceId: UUID(), source: .system, english: "Second paragraph.", chinese: nil,
+    id: UUID(), source: .system, english: "Second paragraph.", chinese: nil,
     expectsTranslation: true)
   await pump(0.2)
   overlay.rootView = OverlayRootView(model: model, actions: OverlayActions())
@@ -335,15 +400,13 @@ private func check(_ ok: Bool, _ message: String) {
       id: id, english: "\(index) " + original, chinese: translated,
       source: .system, isFinal: true, expectsTranslation: true, speakerLabel: "Claude Mango")
     model.applyInterim(
-      utteranceId: id, source: line.source, english: line.english,
+      id: id, source: line.source, english: line.english,
       chinese: line.chinese, expectsTranslation: true)
-    model.applyCommit(
-      utteranceId: id, source: line.source, sentences: [(id, line.english)],
-      expectsTranslation: true, speakerLabel: line.speakerLabel)
-    controller.model.applyCommit(
-      utteranceId: nil, source: line.source,
-      sentences: [(id, line.english)], expectsTranslation: true,
-      speakerLabel: line.speakerLabel, provisional: [id: translated])
+    for overlay in [model, controller.model] {
+      overlay.applyCommit(id: id, source: line.source, english: line.english, expectsTranslation: true)
+      overlay.applyTranslation(id: id, text: translated)
+      overlay.applySpeaker(id: id, label: "Claude Mango")
+    }
     let row = hosted(
       BandLineView(
         line: line, fontSize: 22, primaryOnTop: .original,
@@ -378,24 +441,28 @@ private func check(_ ok: Bool, _ message: String) {
   controller.model.historyLineCount = 0
   controller.model.showSecondLine = false
   let live = UUID()
-  controller.model.applyInterim(utteranceId: live, source: .system, english: original,
+  controller.model.applyInterim(id: live, source: .system, english: original,
     chinese: nil, expectsTranslation: false)
   await pump(0.2)
   let expanded = controller.panel?.frame
-  let lockedRows = Array((controller.model.band.slot?.originalRows.rows ?? []).dropLast())
-  controller.model.applyInterim(utteranceId: live, source: .system, english: "The meeting",
+  controller.model.applyInterim(id: live, source: .system, english: "This is a caption",
     chinese: nil, expectsTranslation: false)
   await pump(0.2)
   check(controller.panel?.frame == expanded,
-    "same utterance reflow does not jump the actual panel: \(String(describing: expanded)) → \(String(describing: controller.panel?.frame))")
-  controller.model.applyCommit(utteranceId: live, source: .system,
-    sentences: [(live, "The meeting.")], expectsTranslation: false)
+    "same sentence reflow does not jump the actual panel: \(String(describing: expanded)) → \(String(describing: controller.panel?.frame))")
+  let finished = UUID()
+  controller.model.applyInterim(id: finished, source: .system, english: original,
+    chinese: nil, expectsTranslation: false)
+  await pump(0.2)
+  let liveRows = controller.model.band.slot?.originalRows.rows ?? []
+  let committed = original.split(separator: " ").dropLast(5).joined(separator: " ")
+  controller.model.applyCommit(id: finished, source: .system, english: committed, expectsTranslation: false)
   await pump(0.2)
   let finalRows = controller.model.band.slot?.originalRows.rows ?? []
-  check(!lockedRows.isEmpty && finalRows.starts(with: lockedRows)
-    && controller.panel?.frame.minY == expanded?.minY,
-    "a late shorter final preserves already displayed rows at the same bottom anchor")
-  controller.model.applyInterim(utteranceId: UUID(), source: .system,
+  check(liveRows.count > 1 && finalRows.starts(with: liveRows.dropLast(liveRows.count - finalRows.count + 1))
+    && finalRows.joined(separator: " ") == committed && controller.panel?.frame.minY == expanded?.minY,
+    "a sentence that ends before its last live words keeps its rows at the same bottom anchor")
+  controller.model.applyInterim(id: UUID(), source: .system,
     english: String(repeating: original, count: 25), chinese: nil, expectsTranslation: false)
   await pump(0.2)
   if let panel = controller.panel, let screen = panel.screen ?? NSScreen.main {
@@ -456,11 +523,10 @@ private func check(_ ok: Bool, _ message: String) {
   let b = UUID()
   let c = UUID()
   model.applyInterim(
-    utteranceId: a, source: .system, english: "FIRST paragraph stays together.",
+    id: a, source: .system, english: "FIRST paragraph stays together.",
     chinese: "第一段完整譯文。", expectsTranslation: true)
   model.applyCommit(
-    utteranceId: a, source: .system, sentences: [(a, "FIRST paragraph stays together.")],
-    expectsTranslation: true)
+    id: a, source: .system, english: "FIRST paragraph stays together.", expectsTranslation: true)
   overlay.rootView = OverlayRootView(model: model, actions: OverlayActions())
   overlay.layoutSubtreeIfNeeded()
   _ = overlay.fittingSize
@@ -491,7 +557,7 @@ private func check(_ ok: Bool, _ message: String) {
   }
   let before = bitmap("paint-before")
   model.applyInterim(
-    utteranceId: b, source: .system, english: "SECOND paragraph pushes the first one upward.",
+    id: b, source: .system, english: "SECOND paragraph pushes the first one upward.",
     chinese: "第二段完整譯文。", expectsTranslation: true)
   overlay.rootView = OverlayRootView(model: model, actions: OverlayActions())
   overlay.layoutSubtreeIfNeeded()
@@ -508,9 +574,9 @@ private func check(_ ok: Bool, _ message: String) {
   check(
     middle.0 > after.0 + 1 && middle.0 < before.0 - 1,
     "paragraph has a measurable intermediate upward animation frame")
-  let secondSentence = "SECOND paragraph pushes the first one upward. A separate sentence follows."
+  let secondSentence = "SECOND paragraph pushes the first one upward, and it goes on until its words need another row."
   model.applyInterim(
-    utteranceId: b, source: .system, english: secondSentence,
+    id: b, source: .system, english: secondSentence,
     chinese: "第二段完整譯文。", expectsTranslation: true)
   overlay.rootView = OverlayRootView(model: model, actions: OverlayActions())
   overlay.layoutSubtreeIfNeeded()
@@ -519,16 +585,13 @@ private func check(_ ok: Bool, _ message: String) {
   let rowMiddle = bitmap("paint-line-middle")
   await pump(0.26)
   let rowAfter = bitmap("paint-line-after")
-  check(model.band.slot?.originalRows.rows == [
-    "SECOND paragraph pushes the first one upward.", "A separate sentence follows."
-  ] && rowMiddle.0 < after.0 && rowMiddle.0 > rowAfter.0
+  check(model.band.slot?.originalRows.rows.count == 2 && rowMiddle.0 < after.0 && rowMiddle.0 > rowAfter.0
     && rowAfter.1 == after.1 && rowAfter.2 == after.2,
-    "a new original sentence within the same ASR segment pushes the unchanged old block upward")
+    "a new row of the live sentence pushes the unchanged old block upward")
   model.applyCommit(
-    utteranceId: b, source: .system,
-    sentences: [(b, secondSentence)], expectsTranslation: true)
+    id: b, source: .system, english: secondSentence, expectsTranslation: true)
   model.applyInterim(
-    utteranceId: c, source: .system, english: "THIRD paragraph evicts the first.", chinese: "第三段。",
+    id: c, source: .system, english: "THIRD paragraph evicts the first.", chinese: "第三段。",
     expectsTranslation: true)
   overlay.rootView = OverlayRootView(model: model, actions: OverlayActions())
   overlay.layoutSubtreeIfNeeded()

@@ -127,7 +127,7 @@ public enum PromptRepairGate {
         guard !orig.isEmpty, !corr.isEmpty else { return .empty }
         guard corr != orig else { return .unchanged }
         guard !corr.contains("\n") else { return .multiline }
-        if readsAsMeta(corr) { return .meta }
+        if readsAsMeta(corr, original: orig) { return .meta }
         // Qwen is trained mostly on Simplified Chinese and drifts into it on an
         // instruction that only says "keep the same language" — Simplified and
         // Traditional are the same language, so the instruction is obeyed and
@@ -173,14 +173,23 @@ public enum PromptRepairGate {
     }
 
     /// The model answering *about* the task instead of doing it.
-    static func readsAsMeta(_ text: String) -> Bool {
-        let lowered = text.lowercased()
+    ///
+    /// A speaker may open with the same words, so an opener counts only when the
+    /// original does not start with it or the output says any of them more often.
+    static func readsAsMeta(_ text: String, original: String) -> Bool {
+        let lowered = text.lowercased(), said = original.lowercased()
         let openers = [
             "here is", "here's", "sure,", "certainly", "i have corrected",
             "the corrected", "no changes", "this sentence", "as an ai",
             "以下是", "好的，", "這句話",
         ]
-        return openers.contains { lowered.hasPrefix($0) }
+        guard let opener = openers.first(where: { lowered.hasPrefix($0) }) else { return false }
+        // Dictation has no commas: "sure add a retry" becomes "Sure, add a retry".
+        func words(_ opener: String) -> String { opener.trimmingCharacters(in: .punctuationCharacters) }
+        return !said.hasPrefix(words(opener)) || openers.map(words).contains {
+            TextCounting.nonOverlappingOccurrences(of: $0, in: lowered)
+                > TextCounting.nonOverlappingOccurrences(of: $0, in: said)
+        }
     }
 
     /// Identifiers, paths, flags and versions, normalized for comparison.

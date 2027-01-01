@@ -67,10 +67,10 @@ public struct SpokenNoiseCleaner: Sendable {
     }
 
     private func cleanupLine(_ line: String) -> String {
-        var result = removeEnglishFillers(line)
+        var result = removeEnglishFillers(LexicalCompressor.holdingLoneDots(line))
         result = removeChineseFillers(result)
         result = collapseEnglishStutters(result)
-        return tidyWhitespace(result)
+        return LexicalCompressor.releasingLoneDots(tidyWhitespace(result))
     }
 
     // MARK: - English
@@ -136,9 +136,12 @@ public struct SpokenNoiseCleaner: Sendable {
         while result.contains("  ") {
             result = result.replacingOccurrences(of: "  ", with: " ")
         }
-        // Removing a filler can strand a space in front of punctuation, in
-        // either half-width or full-width form.
-        for mark in [",", ".", "!", "?", ";", ":", "，", "。", "！", "？", "、", "；", "："] {
+        // Removing a filler can strand a space in front of punctuation. An ASCII
+        // mark that opens a name keeps its space: ".env", "./foo", ".NET".
+        result = result.replacingOccurrences(
+            of: " ([,.!?;:])(?![A-Za-z0-9_./-])", with: "$1", options: .regularExpression
+        )
+        for mark in ["，", "。", "！", "？", "、", "；", "："] {
             result = result.replacingOccurrences(of: " \(mark)", with: mark)
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -77,10 +77,14 @@ final class DictationHUDWindow {
     /// text, so the two cannot drift. It is also the click-through strip.
     static let previewHeight: CGFloat = previewViewport + 6
 
-    func update(phase: QuickDictationController.Phase, text: String, live: String = "") {
+    /// `pane` replaces the mode buttons with one that opens that permission.
+    func update(
+        phase: DictationPhase, text: String, live: String = "", offering pane: PermissionPane? = nil
+    ) {
         model.phase = phase
         model.text = text
         model.live = live
+        model.offeredPane = pane
         guard let panel else { return }
         (panel.contentView as? HandleOnlyHostingView<DictationHUDView>)?.passThroughBottom =
             text.isEmpty ? 0 : Self.previewHeight
@@ -199,7 +203,8 @@ private final class HandleOnlyHostingView<Content: View>: NSHostingView<Content>
 
 @MainActor
 private final class HUDModel: ObservableObject {
-    @Published var phase: QuickDictationController.Phase = .idle
+    @Published var phase: DictationPhase = .idle
+    @Published var offeredPane: PermissionPane?
     @Published var text: String = ""
     @Published var mode: PromptQuickInsertMode = .tidiedTranscript
     /// The tail of `text` that is still being revised by the recognizer. Kept
@@ -254,15 +259,28 @@ private struct DictationHUDView: View {
                 Spacer(minLength: 0)
                 // The panel is the only place either key is discoverable: it is on
                 // screen while another application has focus, so there is no menu
-                // to find them in.
-                Text("⌃⌥Space · esc")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(CaptionTheme.Palette.inkTertiary)
-                    .help("⌃⌥Space 完成並插入 · esc 取消不插入")
+                // to find them in. A note needs the width for its own words.
+                if !isNote {
+                    Text("⌃⌥Space · esc")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CaptionTheme.Palette.inkTertiary)
+                        .help("⌃⌥Space 完成並插入 Finish and insert · esc 取消 Cancel")
+                }
                 cancelButton
                 dragHandle
             }
-            modePicker
+            if let pane = model.offeredPane {
+                Button(PermissionPane.buttonTitle) { pane.open() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(CaptionTheme.Palette.inkPrimary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 5)
+                        .fill(CaptionTheme.Palette.privacy.opacity(0.22)))
+            } else {
+                modePicker
+            }
             if !model.text.isEmpty {
                 // A two-row window onto the whole transcript, held at the bottom.
                 //
@@ -301,6 +319,11 @@ private struct DictationHUDView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(CaptionTheme.Palette.inkTertiary.opacity(0.25), lineWidth: 1)
         )
+    }
+
+    private var isNote: Bool {
+        if case .failed = model.phase { return true }
+        return false
     }
 
     /// What gets inserted at the cursor. Three buttons rather than a `Picker`,
@@ -345,7 +368,7 @@ private struct DictationHUDView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("取消，不插入任何文字 Cancel without inserting")
+        .help("取消，不插入文字；說完後取消會保留在剪貼簿 Cancel without inserting. After speaking, the words stay on the clipboard.")
         .accessibilityLabel("取消口述 Cancel dictation")
     }
 
@@ -378,12 +401,12 @@ private struct DictationHUDView: View {
             // had the static one. Reusing the type keeps the two surfaces
             // pulsing at the same rate, which is the point of them matching.
             BreathingDot(color: CaptionTheme.Palette.mic, size: 8)
-        case .downloading, .warming, .finishing, .preparingModel, .tidying, .compiling:
+        case .downloading, .warming, .finishing, .preparingModel, .tidying, .compiling, .cancelling:
             ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 8, height: 8)
         case .inserting:
             Image(systemName: "text.cursor").font(.system(size: 10))
                 .foregroundStyle(CaptionTheme.Palette.privacy)
-        case .failed:
+        case .interrupted, .failed:
             Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
                 .foregroundStyle(.orange)
         case .idle:
@@ -396,9 +419,13 @@ private struct DictationHUDView: View {
         case .idle: return ""
         case let .downloading(fraction): return "下載語音模型 Downloading… \(Int(fraction * 100))%"
         case .warming: return "載入模型 Warming up…"
-        case .preparingModel: return "準備語言模型 Preparing model…"
+        case .preparingModel(nil): return "準備語言模型 Preparing model…"
+        case let .preparingModel(download?):
+            return "下載語言模型 \(Int(download * 100))% Downloading…"
         case .listening: return "聆聽中 Listening…"
+        case .interrupted: return "已停止，再按一次插入 Stopped, press again"
         case .finishing: return "收尾中 Finishing…"
+        case .cancelling: return "取消中 Cancelling…"
         case let .tidying(fraction): return "整理逐字稿 Tidying… \(Int(fraction * 100))%"
         case let .compiling(tokens): return tokens > 0 ? "編譯中 Compiling… \(tokens)" : "編譯中 Compiling…"
         case let .failed(message): return message

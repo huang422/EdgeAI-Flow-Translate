@@ -62,80 +62,71 @@ public struct TranscriptExporter: TranscriptExporting {
         var out = "# \(session.title ?? "Meeting Transcript")\n\n"
         out += "- Started: \(iso(session.startedAt))\n"
         if let e = session.endedAt { out += "- Ended: \(iso(e))\n" }
-        out += "- Languages: \(session.firstLanguage) → \(session.secondLanguage)\n\n"
+        // Without a second caption there is no second language.
+        let languages = [session.firstLanguage, session.secondLanguage].filter { !$0.isEmpty }
+        out += "- Languages: \(languages.joined(separator: " → "))\n\n"
         out += "## Transcript\n\n"
-        for seg in segments {
+        for seg in segments.joinedBySpeaker() {
             out += "**\(clockTime(seg.createdAt)) \(speakerPrefix(seg))(\(seg.source.rawValue))**\n\n"
             out += "- \(seg.sourceText)\n"
             if let t = seg.translatedText { out += "- \(t)\n" }
             out += "\n"
         }
-        if let english { out += renderSummaryMarkdown(english, title: "Summary (English)") }
-        if let chinese { out += renderSummaryMarkdown(chinese, title: "Summary (繁體中文)") }
+        if let english { out += "## Summary (English)\n\n" + renderSummary(english, markdown: true) }
+        if let chinese { out += "## Summary (繁體中文)\n\n" + renderSummary(chinese, markdown: true) }
         return out
     }
 
-    private func renderSummaryMarkdown(_ s: Summary, title: String) -> String {
-        var out = "## \(title)\n\n\(s.overview)\n\n"
-        if !s.keyPoints.isEmpty {
-            out += "### 重點 Key Points\n\n" + s.keyPoints.map { "- \($0)" }.joined(separator: "\n") + "\n\n"
+    private func renderSummary(_ summary: Summary, markdown: Bool) -> String {
+        var out = summary.overview + "\n\n"
+        func section(_ title: String, _ lines: [String]) {
+            guard !lines.isEmpty else { return }
+            out += (markdown ? "### \(title)" : title) + "\n\n" + lines.joined(separator: "\n") + "\n\n"
         }
-        if !s.decisions.isEmpty {
-            out += "### 決議 Decisions\n\n" + s.decisions.map { "- \($0)" }.joined(separator: "\n") + "\n\n"
-        }
-        if !s.actionItems.isEmpty {
-            out += "### 待辦 Action Items\n\n"
-            for a in s.actionItems {
-                var line = "- \(a.text)"
-                if let o = a.owner { line += " (負責: \(o))" }
-                if let d = a.due { line += " (期限: \(d))" }
-                out += line + "\n"
-            }
-            out += "\n"
-        }
-        if !s.qa.isEmpty {
-            out += "### Q&A\n\n"
-            for q in s.qa { out += "- **Q:** \(q.question)\n  - **A:** \(q.answer)\n" }
-            out += "\n"
-        }
-        if !s.glossary.isEmpty {
-            out += "### 名詞表 Glossary\n\n"
-            for g in s.glossary { out += "- **\(g.term)**: \(g.definition)\n" }
-            out += "\n"
-        }
+        let strong = { markdown ? "**\($0)**" : $0 }
+        section("重點 Key Points", summary.keyPoints.map { "- \($0)" })
+        section("決議 Decisions", summary.decisions.map { "- \($0)" })
+        section("待辦 Action Items", summary.actionItems.map { item in
+            "- \(item.text)" + (item.owner.map { " (負責 Owner: \($0))" } ?? "") + (item.due.map { " (期限 Due: \($0))" } ?? "")
+        })
+        section("Q&A", summary.qa.map { "- \(strong("Q:")) \($0.question)\n  - \(strong("A:")) \($0.answer)" })
+        section("名詞表 Glossary", summary.glossary.map { "- \(strong($0.term)): \($0.definition)" })
         return out
     }
 
     private func renderPlainText(session: Session, segments: [TranscriptSegment], chinese: Summary?, english: Summary?) -> String {
         var out = "\(session.title ?? "Meeting Transcript")\n\n"
-        for seg in segments {
+        // Empty when the second caption was switched on in the middle of the meeting.
+        let target = session.secondLanguage.isEmpty ? "TR" : session.secondLanguage.prefix(2).uppercased()
+        for seg in segments.joinedBySpeaker() {
             out += "\(clockTime(seg.createdAt)) \(speakerPrefix(seg))(\(seg.source.rawValue))\n"
             out += "  \(seg.source == .microphone ? "MIC" : "SYS") | \(seg.sourceText)\n"
-            if let t = seg.translatedText { out += "  ZH: \(t)\n" }
+            if let t = seg.translatedText { out += "  \(target): \(t)\n" }
             out += "\n"
         }
-        if let english { out += "=== Summary (English) ===\n\(english.overview)\n\n" }
-        if let chinese { out += "=== 摘要 (繁體中文) ===\n\(chinese.overview)\n" }
+        if let english { out += "=== Summary (English) ===\n\n" + renderSummary(english, markdown: false) }
+        if let chinese { out += "=== 摘要 (繁體中文) ===\n\n" + renderSummary(chinese, markdown: false) }
         return out
     }
 
     private func renderSRT(segments: [TranscriptSegment]) -> String {
-        var out = ""
-        for (i, seg) in segments.enumerated() {
-            out += "\(i + 1)\n"
-            out += "\(srtTime(seg.startTime)) --> \(srtTime(seg.endTime))\n"
-            out += "\(speakerPrefix(seg))\(seg.sourceText)\n"
-            if let t = seg.translatedText { out += "\(t)\n" }
-            out += "\n"
-        }
-        return out
+        cues(segments, time: srtTime)
     }
 
     private func renderVTT(segments: [TranscriptSegment]) -> String {
-        var out = "WEBVTT\n\n"
-        for (i, seg) in segments.enumerated() {
+        "WEBVTT\n\n" + cues(segments, time: vttTime)
+    }
+
+    private func cues(_ segments: [TranscriptSegment], time: (TimeInterval) -> String) -> String {
+        // Two sources finish their sentences out of start order.
+        let sorted = segments.sorted { $0.startTime < $1.startTime }
+        var out = ""
+        for (i, seg) in sorted.enumerated() {
+            // The stored end is the last word's, so without extra time a one-word cue only flashes.
+            let held = max(seg.startTime + 1, seg.endTime + 0.3)
+            let next = i + 1 < sorted.count ? sorted[i + 1].startTime : held
             out += "\(i + 1)\n"
-            out += "\(vttTime(seg.startTime)) --> \(vttTime(seg.endTime))\n"
+            out += "\(time(seg.startTime)) --> \(time(max(seg.endTime, min(held, next))))\n"
             out += "\(speakerPrefix(seg))\(seg.sourceText)\n"
             if let t = seg.translatedText { out += "\(t)\n" }
             out += "\n"

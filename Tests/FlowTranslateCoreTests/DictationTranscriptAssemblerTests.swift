@@ -27,6 +27,19 @@ struct DictationTranscriptAssemblerTests {
         #expect(joined == "Hello there")
     }
 
+    @Test("Bare sentences meet without a space inside Chinese or Japanese only", arguments: [
+        ("我們把設定改好了", "然後再跑一次測試", "我們把設定改好了然後再跑一次測試"),
+        ("數字正常。", "我們星期四上線", "數字正常。我們星期四上線"),
+        ("設定を変えました", "もう一度試します", "設定を変えましたもう一度試します"),
+        ("Let's ship it.", "然後通知客戶", "Let's ship it. 然後通知客戶"),
+        ("回去看一下", "API 文件", "回去看一下 API 文件"),
+        ("先修好。", "Then test", "先修好。Then test"),
+        ("안녕하세요", "시작할까요", "안녕하세요 시작할까요"),
+    ])
+    func bareSentencesJoinByScript(_ left: String, _ right: String, _ joined: String) {
+        #expect(DictationTranscriptAssembler.join(left, right, segmentsCarryOwnSpacing: false) == joined)
+    }
+
     /// The Prompt tab joins a *typed draft* to a recognizer segment, and a draft
     /// that ends in a space has already written the join. Adding a second one is
     /// the same defect as the CJK space, just in the other direction.
@@ -47,6 +60,38 @@ struct DictationTranscriptAssemblerTests {
         #expect(DictationTranscriptAssembler.join(
             "First item\n", "second item", segmentsCarryOwnSpacing: false)
             == "First item\nsecond item")
+    }
+
+    /// The built-in engine's first segment starts without a space, because it never
+    /// saw the text that was already in the box.
+    @Test("The first segment is spaced from earlier text the way the script writes it", arguments: [
+        ("typed", "Please", "typed Please"),
+        ("Done.", "Please", "Done. Please"),
+        ("typed", "請重試", "typed 請重試"),
+        ("修好", "retry", "修好 retry"),
+        ("先修好", "再測試", "先修好再測試"),
+        ("先修好。", "Then test", "先修好。Then test"),
+        ("안녕하세요", "시작할까요", "안녕하세요 시작할까요"),
+        ("First item\n", "Second", "First item\nSecond"),
+        ("typed", " Please", "typed Please"),
+        ("", "Please", "Please"),
+    ])
+    func firstSegmentAfterEarlierText(_ draft: String, _ segment: String, _ expected: String) {
+        for ownSpacing in [true, false] {
+            #expect(DictationTranscriptAssembler.join(
+                draft, segment, segmentsCarryOwnSpacing: ownSpacing, startsDictation: true) == expected)
+        }
+        #expect(DictationTranscriptAssembler.assemble(
+            transcript: draft, carriedInterim: segment, drainProducedText: false,
+            segmentsCarryOwnSpacing: true, startsDictation: true) == expected)
+    }
+
+    @Test("Words already in the box do not hide the same words when they are spoken")
+    func spokenWordsThatRepeatTheDraftAreKept() {
+        let assembled = DictationTranscriptAssembler.assemble(
+            transcript: "Fix the uploader", carriedInterim: "uploader", drainProducedText: false,
+            segmentsCarryOwnSpacing: true, startsDictation: true)
+        #expect(assembled == "Fix the uploader uploader")
     }
 
     // MARK: - The duplication bug
@@ -99,6 +144,16 @@ struct DictationTranscriptAssemblerTests {
         #expect(assembled == "第一句已經完成。第二句還在辨識中")
     }
 
+    @Test("The leading space of an un-drained segment survives", arguments: [true, false])
+    func carriedLeadingSpaceIsTheJoin(ownSpacing: Bool) {
+        let assembled = DictationTranscriptAssembler.assemble(
+            transcript: "Please add a retry",
+            carriedInterim: " to the uploader ",
+            drainProducedText: false,
+            segmentsCarryOwnSpacing: ownSpacing)
+        #expect(assembled == "Please add a retry to the uploader")
+    }
+
     // MARK: - The pre-drain containment case
 
     @Test("An interim already finalized before the key press is not repeated")
@@ -111,16 +166,25 @@ struct DictationTranscriptAssemblerTests {
         #expect(assembled == "幫我把這段話整理成一封信")
     }
 
-    /// Spacing differs between a final and its interim by design, so it must not
-    /// be what decides the comparison.
-    @Test("Containment ignores whitespace differences")
-    func containmentIgnoresWhitespace() {
+    /// Spacing and punctuation differ between a final and its interim by design, so
+    /// they must not be what decides the comparison.
+    @Test("The comparison ignores spacing and punctuation", arguments: [
+        ("為何我開內建的 Mac", "為何我開內建的Mac"),
+        ("Add a retry to the uploader.", "to the uploader"),
+    ])
+    func comparisonIgnoresSpacingAndPunctuation(_ transcript: String, _ interim: String) {
         let assembled = DictationTranscriptAssembler.assemble(
-            transcript: "為何我開內建的 Mac",
-            carriedInterim: "為何我開內建的Mac",
-            drainProducedText: false,
+            transcript: transcript, carriedInterim: interim, drainProducedText: false,
             segmentsCarryOwnSpacing: true)
-        #expect(assembled == "為何我開內建的 Mac")
+        #expect(assembled == transcript)
+    }
+
+    @Test("A phrase said earlier does not hide the same words at the end")
+    func repeatedPhraseIsKept() {
+        let assembled = DictationTranscriptAssembler.assemble(
+            transcript: "Fix the uploader. Add a retry to", carriedInterim: " the uploader",
+            drainProducedText: false, segmentsCarryOwnSpacing: true)
+        #expect(assembled == "Fix the uploader. Add a retry to the uploader")
     }
 
     // MARK: - Edges

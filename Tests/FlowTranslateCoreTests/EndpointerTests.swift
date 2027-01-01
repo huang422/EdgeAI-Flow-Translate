@@ -16,7 +16,7 @@ import Testing
     }
 
     @Test func finalizesOnSpeechEndAfterMinSpeech() {
-        var ep = Endpointer(config: .init(minSpeech: 0.30, maxSpeech: 10))
+        var ep = Endpointer(config: .init(minSpeech: 0.30))
         _ = ep.process(speechStarted: true, speechEnded: false, dt: 0.1)
         for _ in 0..<4 { _ = ep.process(speechStarted: false, speechEnded: false, dt: 0.1) }  // ≥ minSpeech
         #expect(ep.process(speechStarted: false, speechEnded: true, dt: 0.1).contains(.finalize))
@@ -24,32 +24,32 @@ import Testing
     }
 
     @Test func tooShortIsDroppedNotFinalized() {
-        var ep = Endpointer(config: .init(minSpeech: 0.30, maxSpeech: 10))
+        var ep = Endpointer(config: .init(minSpeech: 0.30))
         _ = ep.process(speechStarted: true, speechEnded: false, dt: 0.1)  // 0.1s only
         let ev = ep.process(speechStarted: false, speechEnded: true, dt: 0.1)  // end too soon
         #expect(ev.contains(.finalize) == false)
         #expect(ep.inUtterance == false)
     }
 
-    @Test func maxSpeechCapFlushes() {
-        var ep = Endpointer(config: .init(minSpeech: 0.30, maxSpeech: 10))
+    /// The recognizer keeps its context for as long as someone talks.
+    @Test func longSpeechNeverEndsWithoutAPause() {
+        var ep = Endpointer()
         _ = ep.process(speechStarted: true, speechEnded: false, dt: 0.1)
-        var finalized = false
-        for _ in 0..<200 where !finalized {  // nonstop voice, no speechEnd
-            finalized = ep.process(speechStarted: false, speechEnded: false, dt: 0.1).contains(.finalize)
+        for _ in 0..<36_000 {
+            #expect(ep.process(speechStarted: false, speechEnded: false, partial: "We need to.", dt: 0.1).isEmpty)
         }
-        #expect(finalized)
+        #expect(ep.inUtterance)
     }
 
     @Test func provisionalPunctuationDoesNotCutActiveSpeech() {
-        var ep = Endpointer(config: .init(minSpeech: 0.30, maxSpeech: 10))
+        var ep = Endpointer(config: .init(minSpeech: 0.30))
         _ = ep.process(speechStarted: true, speechEnded: false, dt: 0.1)
         for _ in 0..<4 { _ = ep.process(speechStarted: false, speechEnded: false, dt: 0.1) }
         #expect(ep.process(speechStarted: false, speechEnded: false, partial: "We should review.", dt: 0.1).isEmpty)
     }
 
     @Test func punctuationBeforeMinSpeechIsIgnored() {
-        var ep = Endpointer(config: .init(minSpeech: 0.30, maxSpeech: 10))
+        var ep = Endpointer(config: .init(minSpeech: 0.30))
         _ = ep.process(speechStarted: true, speechEnded: false, dt: 0.1)
         #expect(ep.process(speechStarted: false, speechEnded: false, partial: "We should review.", dt: 0.1).isEmpty)
     }
@@ -112,13 +112,12 @@ import Testing
         #expect(!Endpointer.isTooShortToClose("我知道了"))
     }
 
-    /// The whole reason it matters: a cough that outlasts `minSpeech` before the
-    /// recognizer says anything used to burn the grace, and `graceUsed` only
-    /// resets on the next `.start` — which never comes, because the blip already
-    /// opened the utterance. Real speech then got cut at its first pause.
+    /// The whole reason it matters: `graceUsed` only resets on the next `.start`,
+    /// which never comes when a cough has already opened the utterance. If the cough
+    /// used up the grace, real speech would be cut at its first pause.
     @Test func aSilentBlipLeavesTheGraceIntact() {
         var endpointer = Endpointer(config: .init(
-            minSpeech: 0.2, maxSpeech: 10, maxGraceEndings: 1
+            minSpeech: 0.2, maxGraceEndings: 1
         ))
         _ = endpointer.process(speechStarted: true, speechEnded: false,
                                dt: 0.3)
@@ -142,7 +141,7 @@ import Testing
     /// lands, one silence window later.
     @Test func graceIsSpentThenTheCloseHappens() {
         var endpointer = Endpointer(config: .init(
-            minSpeech: 0.2, maxSpeech: 10, maxGraceEndings: 1
+            minSpeech: 0.2, maxGraceEndings: 1
         ))
         _ = endpointer.process(speechStarted: true, speechEnded: false,
                                dt: 0.3)

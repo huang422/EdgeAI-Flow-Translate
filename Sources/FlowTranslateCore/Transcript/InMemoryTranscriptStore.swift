@@ -7,8 +7,6 @@ public final class InMemoryTranscriptStore: TranscriptStoring {
     private var _segments: [TranscriptSegment] = []
     private var indexById: [UUID: Int] = [:]
 
-    public var onChange: (() -> Void)?
-
     public init() {}
 
     public var segments: [TranscriptSegment] { _segments }
@@ -23,30 +21,30 @@ public final class InMemoryTranscriptStore: TranscriptStoring {
         session = s
         _segments.removeAll()
         indexById.removeAll()
-        onChange?()
         return s
     }
 
     public func append(_ segment: TranscriptSegment) {
         indexById[segment.id] = _segments.count
         _segments.append(segment)
-        onChange?()
     }
 
     public func updateTranslation(segmentId: UUID, translated: String) {
         guard let i = indexById[segmentId] else { return }
         _segments[i].translatedText = translated
-        onChange?()
     }
 
     public func updateSourceText(segmentId: UUID, corrected: String) {
         guard let i = indexById[segmentId] else { return }
         _segments[i].sourceText = corrected
-        onChange?()
+    }
+
+    public func updateSpeaker(segmentId: UUID, label: String) {
+        guard let i = indexById[segmentId] else { return }
+        _segments[i].speakerLabel = label
     }
 
     public func endSession() {
         session?.endedAt = Date()
-        onChange?()
     }
 }

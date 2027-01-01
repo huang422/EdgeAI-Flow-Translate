@@ -1,8 +1,9 @@
 import Foundation
 
 /// Basic text cleanup: removes common spoken filler words and collapses
-/// repeated whitespace (FR-006). Applies only to finalized sentences; the
-/// platform layer may swap in a richer ITN implementation.
+/// repeated whitespace (FR-006). Live and finished text both pass through it, so
+/// it may only drop whole words; the platform layer may swap in a richer ITN
+/// implementation.
 ///
 /// The default filler list is deliberately restricted to UNAMBIGUOUS
 /// hesitation sounds. Multi-word discourse phrases ("you know", "i mean",

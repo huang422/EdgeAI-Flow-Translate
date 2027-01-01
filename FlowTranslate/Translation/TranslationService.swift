@@ -1,107 +1,175 @@
 import Foundation
 import FlowTranslateCore
+import OSLog
 
-/// Real-time translation bridge: queues finalized English sentences for the
-/// on-device Translation session in TranslationHostView, calling back via
-/// onResult when done (FR-002).
+/// Queues text for macOS's on-device Translation framework, whose sessions live in
+/// `TranslationHostView`, and reports the results by id.
 ///
-/// Uses macOS's built-in Translation framework → fully local, zero model
-/// management. The actual translation runs in `TranslationHostView`; a custom
-/// NMT (CoreML/MLX) could replace it without touching upper layers.
+/// With two models, a finished sentence goes to the fast one first. Only that draft asks for
+/// the accurate version, so a draft can never replace it.
 @MainActor
 final class TranslationService: ObservableObject {
-    struct LanguagePair: Hashable, Sendable {
-        let source: String
-        let target: String
+    enum Stage {
+        /// The sentence is still being spoken.
+        case live
+        /// A finished sentence that the accurate model will translate again.
+        case draft
+        case final
     }
 
-    struct Pending: Sendable {
+    private enum Work { case live, sentence, refinement(draft: String?) }
+
+    private struct Request {
         let id: UUID
         let text: String
-        let pair: LanguagePair
+        let work: Work
+        let asked: TimeInterval
     }
 
-    private struct RequestKey: Hashable {
-        let pair: LanguagePair
+    private struct CacheKey: Hashable {
+        let model: TranslationRoute.Model
         let text: String
     }
 
-    @Published var sourceLanguage: String = "en"
-    @Published var targetLanguage: String = "zh-Hant"
-    @Published var enabled: Bool = true
+    /// Nil until the models for the language pair are known, and while this service is not used.
+    @Published private(set) var route: TranslationRoute?
+    /// Grows when a window closes that answered the requests, so that another window takes over.
+    @Published private(set) var lostSessions = 0
 
-    var languagePair: LanguagePair { LanguagePair(source: sourceLanguage, target: targetLanguage) }
-
-    var onResult: ((UUID, String) -> Void)?
+    var onResult: ((UUID, String, Stage) -> Void)?
+    /// The text with this id will not be translated.
+    var onFailure: ((UUID) -> Void)?
     /// Called when the on-device language pack can't be prepared (e.g. user
     /// declined the download), so the UI can tell the user translation is off.
     var onUnavailable: (() -> Void)?
 
-    private var continuation: AsyncStream<Pending>.Continuation?
-    private var streamPair: LanguagePair?
-    private var buffered: [Pending] = []
-    private let maxBuffered = 64
-    // Apple translates each input independently. Reusing an exact completed
-    // input avoids translating the last partial again when it becomes final.
-    // Language pairs are part of the key; the small FIFO stays bounded.
-    private var completed: [RequestKey: String] = [:]
-    private var completedOrder: [RequestKey] = []
+    /// An accurate translation takes about a second. Started later than this, it would come
+    /// when the draft is already being read, and hold up the live captions for it.
+    private static let patience: TimeInterval = 1.5
 
-    init() {}
+    private static let log = Logger(subsystem: "dev.flowtranslate.app", category: "translation")
+    private let now: () -> TimeInterval
+    private var lanes: [TranslationRoute.Model: AsyncStream<Request>.Continuation] = [:]
+    /// Finished sentences that arrived before a session was ready for them.
+    private var waiting: [Request] = []
+    private var gate = AccurateModelGate()
+    private var completed: [CacheKey: String] = [:]
+    private var completedOrder: [CacheKey] = []
+    private let limit = 64
 
-    func translate(id: UUID, text: String) {
-        guard enabled else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let pending = Pending(id: id, text: trimmed, pair: languagePair)
-        if let cached = cachedTranslation(for: pending) {
-            onResult?(id, cached)
-            return
-        }
-        if let continuation, streamPair == pending.pair {
-            continuation.yield(pending)
-        } else {
-            // No active session (e.g. just after a language switch) → buffer.
-            buffered.append(pending)
-            if buffered.count > maxBuffered { buffered.removeFirst(buffered.count - maxBuffered) }
-        }
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
     }
 
-    func cachedTranslation(for pending: Pending) -> String? {
-        completed[key(for: pending)]
+    func setRoute(_ next: TranslationRoute?) {
+        if next == nil { waiting = [] }
+        guard next != route else { return }
+        lanes.values.forEach { $0.finish() }
+        lanes = [:]
+        completed = [:]
+        completedOrder = []
+        route = next
     }
 
-    func complete(_ pending: Pending, translation: String, from pair: LanguagePair) {
-        guard pending.pair == pair,
-              !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let key = key(for: pending)
-        if completed[key] == nil {
-            completedOrder.append(key)
-            if completedOrder.count > maxBuffered {
-                completed.removeValue(forKey: completedOrder.removeFirst())
+    /// Returns false when no model can translate live text right now.
+    func translateLive(id: UUID, text: String) -> Bool {
+        guard let model = route?.live else { return false }
+        return send(Request(id: id, text: text, work: .live, asked: now()), to: model)
+    }
+
+    func translateSentence(id: UUID, text: String) {
+        let request = Request(id: id, text: text, work: .sentence, asked: now())
+        if let model = route?.first {
+            if let known = completed[CacheKey(model: model, text: text)] { return deliver(known, for: request) }
+            if send(request, to: model) { return }
+        }
+        waiting.append(request)
+        if waiting.count > limit { waiting.removeFirst() }
+    }
+
+    /// Returns false when no session serves this model.
+    private func send(_ request: Request, to model: TranslationRoute.Model) -> Bool {
+        if case .enqueued = lanes[model]?.yield(request) { true } else { false }
+    }
+
+    /// Answers the requests for one model, one at a time, until the route changes or the task
+    /// is cancelled.
+    func serve(_ model: TranslationRoute.Model, of route: TranslationRoute,
+               translate: (String) async throws -> String) async {
+        // An obsolete session may finish preparing after its replacement.
+        guard route == self.route else { return }
+        let (requests, lane) = AsyncStream.makeStream(of: Request.self)
+        lanes.updateValue(lane, forKey: model)?.finish()
+        defer { if Task.isCancelled, route == self.route, model == route.first { lostSessions += 1 } }
+        if model == route.first {
+            waiting.forEach { lane.yield($0) }
+            waiting = []
+        }
+        for await request in requests {
+            let key = CacheKey(model: model, text: request.text)
+            if let known = completed[key] {
+                deliver(known, for: request)
+                continue
+            }
+            // Checked again here: an earlier request may have failed while this one was queued.
+            if case .refinement(let draft) = request.work, !isWorthRefining(request, draft: draft) {
+                settle(request, draft: draft)
+                continue
+            }
+            let sent = now()
+            let text = (try? await translate(request.text))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard route == self.route else { return }
+            guard !Task.isCancelled else { return fail(request) }
+            if case .refinement = request.work {
+                gate.record(characters: text.count, seconds: now() - sent, at: now())
+                if !gate.isOpen(at: now()) { Self.log.notice("The accurate translation model failed or was too slow, so it rests.") }
+            }
+            if text.isEmpty {
+                fail(request)
+            } else {
+                remember(text, for: key)
+                deliver(text, for: request)
             }
         }
-        completed[key] = translation
-        onResult?(pending.id, translation)
     }
 
-    private func key(for pending: Pending) -> RequestKey {
-        RequestKey(pair: pending.pair, text: pending.text)
-    }
-
-    /// Creates a FRESH request stream for a new translation session. The host
-    /// view calls this each time the session (language pair) changes, so a
-    /// language switch never leaves the second caption consuming a dead stream.
-    func makeStream(for pair: LanguagePair) -> AsyncStream<Pending> {
-        // An obsolete session may finish preparing after its replacement. It
-        // must not take the current session's continuation away.
-        guard pair == languagePair else { return AsyncStream { $0.finish() } }
-        continuation?.finish()
-        streamPair = pair
-        return AsyncStream(bufferingPolicy: .unbounded) { cont in
-            self.continuation = cont
-            for pending in self.buffered where pending.pair == pair { cont.yield(pending) }
-            self.buffered.removeAll { $0.pair == pair }
+    private func deliver(_ text: String, for request: Request) {
+        switch request.work {
+        case .live: onResult?(request.id, text, .live)
+        case .sentence where route?.isTwoSpeed == true: refine(request, draft: text)
+        case .sentence, .refinement: onResult?(request.id, text, .final)
         }
+    }
+
+    private func fail(_ request: Request) {
+        switch request.work {
+        case .live: onFailure?(request.id)
+        case .sentence where route?.isTwoSpeed == true: refine(request, draft: nil)
+        case .sentence: onFailure?(request.id)
+        case .refinement(let draft): settle(request, draft: draft)
+        }
+    }
+
+    private func refine(_ request: Request, draft: String?) {
+        let refinement = Request(id: request.id, text: request.text, work: .refinement(draft: draft), asked: request.asked)
+        guard isWorthRefining(request, draft: draft), send(refinement, to: .accurate) else {
+            return settle(request, draft: draft)
+        }
+        if let draft { onResult?(request.id, draft, .draft) }
+    }
+
+    private func isWorthRefining(_ request: Request, draft: String?) -> Bool {
+        gate.isOpen(at: now()) && (draft == nil || now() - request.asked < Self.patience)
+    }
+
+    /// Without an accurate version, the draft is the translation.
+    private func settle(_ request: Request, draft: String?) {
+        if let draft { onResult?(request.id, draft, .final) } else { onFailure?(request.id) }
+    }
+
+    /// The last live text is often the finished sentence.
+    private func remember(_ text: String, for key: CacheKey) {
+        if completed.updateValue(text, forKey: key) == nil { completedOrder.append(key) }
+        if completedOrder.count > limit { completed[completedOrder.removeFirst()] = nil }
     }
 }

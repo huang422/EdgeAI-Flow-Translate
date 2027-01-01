@@ -14,7 +14,8 @@ welcome — bug reports, fixes, features, and docs.
 
 ## Development setup
 
-Requirements: macOS 15+ on Apple Silicon, **Xcode 26+** (macOS 26+ SDK and Metal Toolchain), and
+Requirements: macOS 15+ on Apple Silicon, **Xcode 26+** (26.4+ for translation at two
+speeds) with its Metal Toolchain, and
 [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 
 ```bash
@@ -38,8 +39,8 @@ make run           # alias for the same Release installation
 ## Pull request checklist
 
 1. Branch off `main` and keep changes focused.
-2. Follow the existing Swift style; keep `FlowTranslateCore` free of
-   platform/UI dependencies (Foundation only).
+2. Follow the existing Swift style; keep `FlowTranslateCore` free of FluidAudio, MLX
+   and UI frameworks.
 3. Add or update tests when you change behavior.
 4. Run `make install` for app changes or `make test` for core-only changes.
 5. Write a clear PR description of what changed and why.
@@ -73,10 +74,11 @@ build/release/Build/Products/Release/FlowTranslateDiagnostics --router-regressio
 
 Pass a local audio file instead of a regression flag for two real ASR sessions
 with both source tags. `--language en-US|auto` and `--tier 560ms|1120ms|2240ms`
-select an already cached variant; `--cold-stop` also checks that delayed final
-results survive Stop. This is ASR/VAD validation, not translation or diarization
-quality evaluation. The first native load may take minutes for device-specific
-Core ML specialization; the second session must reuse the resident weights.
+select an already cached variant; `--cold-stop` also checks that what was said
+before the model was ready survives Stop. This is ASR/VAD validation, not translation
+or diarization quality evaluation. The first load after a macOS update takes longer,
+because Core ML compiles the model for this Mac; the second session must reuse the
+resident weights.
 
 The model-free termination target compiles the production `AppDelegate` with a
 fake cleanup operation. It catches main-queue termination deadlocks and checks
@@ -104,6 +106,19 @@ Pass `--diarization --source-prewarm` with a local audio file to time startup
 using cached speaker assets and the same early preload path as app launch.
 `--variant-regression` covers shared weight identity and rapid preset changes
 while an earlier native load is still in progress.
+`--switch-regression --audio talk.wav --reference talk.txt` holds the Neural Engine
+version back and checks that each source moves to it once, between two sentences,
+without losing words. `--startup --audio talk.wav` prints how long a start takes.
+`--sentence-regression --audio talk.wav --reference talk.txt` checks two sources at
+once: no lost words, no rewritten live text and no paragraph-long captions, also
+across a gap in the audio, and that audio which waited for the recognizer is kept for
+30 seconds. With cached speaker models it also checks that names follow
+their sentences once, and that the one voice in `talk.wav` has one name from the first
+sentence on, also across the gap. `talk.wav` must be one English voice and longer than
+70 seconds, such as macOS `say` writes it. `--switch-regression` needs all three Latin
+tiers and the speaker models; `--variant-regression` needs the multilingual 1120 and
+2240 ms models. Add `--other-language korean.wav` to check that speech the
+recognizer is not set to does not hold captions up.
 
 ## Caption UI and translation regressions
 
@@ -122,7 +137,8 @@ The UI script compiles the current view declarations with fixture outer chrome.
 It checks three window sizes, a complete summary card and status/button rows,
 an anchored lower edge, natural panel growth for one to three complete bilingual
 units, intermediate roll/fade frames, and scrolling to both ends of an
-over-height caption. It also opens the actual Settings sheet
+over-height caption. It replays the fast draft and the accurate translation of a
+sentence, including a late and a failed one. It also opens the actual Settings sheet
 from the main button, switches panes, scrolls the form and dismisses the sheet.
 The close fixture sends native window-close notifications through the production
 handler, with test model holders and audio input. It covers the last window,

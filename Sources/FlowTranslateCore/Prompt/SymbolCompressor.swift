@@ -210,9 +210,8 @@ public enum SymbolCompressor {
     /// The symbol at the head of an annotated bullet, or the bullet itself.
     ///
     /// `expand` and the renderer both have to recognise `SYMBOL — reason` as the
-    /// symbol it carries; matching only bare identifiers would leave a
-    /// counter-intuitive rule unexpandable, which is the state the old code
-    /// avoided by never producing one.
+    /// symbol it carries; matching only bare identifiers would leave such a rule
+    /// unexpandable.
     public static func leadingSymbol(of item: String) -> String? {
         let head = item.components(separatedBy: " — ").first ?? item
         let trimmed = head.trimmingCharacters(in: .whitespaces)
@@ -340,9 +339,10 @@ public enum SymbolCompressor {
                 // and "do not add new dependencies" share almost every token.
                 // Requiring the polarity to agree is what stops the compressor
                 // from inverting a constraint's meaning.
-                guard isNegated(target) == candidateNegated else { continue }
+                let phrase = shape(of: target)
+                guard phrase.isNegated == candidateNegated else { continue }
 
-                let score = overlap(candidateTokens, tokens(of: target))
+                let score = overlap(candidateTokens, phrase.tokens)
                 guard score >= matchThreshold else { continue }
                 if let current = best, current.symbol != rule.symbol {
                     // Whichever of the two ends up losing is still the best
@@ -376,6 +376,34 @@ public enum SymbolCompressor {
     /// 0.03 or lower. Anything in between is genuinely ambiguous.
     static let ambiguityMargin = 0.15
 
+    /// A rule phrase as the matcher reads it.
+    private final class PhraseShape: Sendable {
+        let tokens: Set<String>
+        let isNegated: Bool
+        init(_ phrase: String) {
+            tokens = SymbolCompressor.tokens(of: phrase)
+            isNegated = SymbolCompressor.isNegated(phrase)
+        }
+    }
+
+    /// Every line of a prompt is compared with every phrase of the rulebook, and
+    /// reading a phrase costs far more than comparing it. Bounded, because
+    /// editing a rule adds an entry per keystroke. `nonisolated(unsafe)`: NSCache
+    /// is documented as thread-safe.
+    nonisolated(unsafe) private static let shapes: NSCache<NSString, PhraseShape> = {
+        let cache = NSCache<NSString, PhraseShape>()
+        cache.countLimit = 4_000
+        return cache
+    }()
+
+    private static func shape(of phrase: String) -> PhraseShape {
+        let key = phrase as NSString
+        if let cached = shapes.object(forKey: key) { return cached }
+        let shape = PhraseShape(phrase)
+        shapes.setObject(shape, forKey: key)
+        return shape
+    }
+
     /// Latin text tokenizes on whitespace; CJK has no word spaces, so each
     /// character is its own token.
     static func tokens(of text: String) -> Set<String> {
@@ -402,18 +430,14 @@ public enum SymbolCompressor {
         return result
     }
 
-    /// Shared fraction of the smaller set, with a floor on the absolute overlap
-    /// so a single common word ("the", "不") cannot carry a match.
     /// Tokens that carry no topic, only grammar or polarity.
     ///
     /// Excluded from the overlap because they are shared by almost every rule.
-    /// Polarity is checked separately by `isNegated`, so letting "no" also count
-    /// as evidence of *which* rule this is had it doing two jobs — and the
-    /// second one badly.
-    /// Kept deliberately small: only grammar and polarity. Words like `new`,
-    /// `add` and `keep` stay informative — they are what tells `NO_DEPS` apart
-    /// from `KEEP_API`, and removing them stopped the matcher recognising
-    /// anything at all.
+    /// Polarity is checked separately by `isNegated`, so "no" is no evidence of
+    /// *which* rule this is.
+    ///
+    /// Kept deliberately small. Words like `new`, `add` and `keep` stay informative:
+    /// they are what tells `NO_DEPS` apart from `KEEP_API`.
     static let uninformativeTokens: Set<String> = [
         "no", "not", "never", "dont", "doesnt", "wont", "without",
         "the", "a", "an", "any", "this", "that", "it", "to", "of", "in", "on",

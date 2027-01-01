@@ -1,18 +1,17 @@
 import SwiftUI
 import AppKit
 import FlowTranslateCore
-import os
 
 // MARK: - Overlay view model
 
 /// Listening state mirrored from the app's `ASRState` so the idle status pill can
 /// reflect reality (listening / loading / warming / not listening) instead of
 /// always claiming "Listening" even when stopped or still loading the model.
-enum OverlayListenState { case idle, loading, warming, listening, failed }
+enum OverlayListenState { case idle, loading, warming, listening, noSource, failed }
 
 /// Observable content + presentation state for the floating caption overlay.
 /// Content lives in `CaptionBandState` (pure, unit-tested core logic): a current
-/// utterance **slot** that morphs in place from interim to finalized (same view
+/// sentence **slot** that morphs in place from interim to finalized (same view
 /// identity → no jump), plus rolled-up history lines.
 ///
 /// The band is pinned by its bottom edge. Bilingual paragraphs retain their view
@@ -25,6 +24,8 @@ final class OverlayModel: ObservableObject {
     /// Mirrors the app's ASR state so the idle pill reflects whether we are really
     /// listening, warming (model loading), or stopped — never a stale "Listening".
     @Published var listenState: OverlayListenState = .idle
+    /// Why the model is not ready yet and what follows, shown while `listenState` is `.warming`.
+    @Published var warmingNote = ""
 
     // Interaction state
     @Published var showControls = false
@@ -39,7 +40,7 @@ final class OverlayModel: ObservableObject {
     }
     @Published var interimStyle: InterimStyle = .markedWithCaret
     /// Mirrors the diarization setting: when on, every line reserves the fixed
-    /// speaker-name slot so the label arriving at finalize can't shift the text.
+    /// speaker-name slot so a label arriving after the sentence can't shift the text.
     @Published var showSpeakerSlot = false
     @Published var reduceMotion = false
 
@@ -51,31 +52,30 @@ final class OverlayModel: ObservableObject {
 
     // MARK: - Band events (called by CaptureViewModel)
 
-    /// Live partial for the displayed utterance (same id all utterance long).
-    func applyInterim(utteranceId: UUID, source: AudioSourceType,
+    /// Live text of the displayed sentence (same id from first word to translation).
+    func applyInterim(id: UUID, source: AudioSourceType,
                       english: String, chinese: String?, expectsTranslation: Bool) {
         guard interimStyle == .markedWithCaret else { return }
-        band.interim(utteranceId: utteranceId, source: source, english: english,
+        band.interim(id: id, source: source, english: english,
                      chinese: chinese, expectsTranslation: expectsTranslation,
                      fitsOriginal: originalWidthCheck(expectsTranslation: expectsTranslation))
     }
 
-    /// Finalized utterance, cleaned + split; the last sentence morphs the slot.
-    func applyCommit(utteranceId: UUID?, source: AudioSourceType,
-                     sentences: [(key: UUID, english: String)], expectsTranslation: Bool,
-                     speakerLabel: String? = nil,
-                     provisional: [UUID: String] = [:]) {
-        band.commit(utteranceId: utteranceId, source: source,
-                    sentences: sentences, expectsTranslation: expectsTranslation,
-                    speakerLabel: speakerLabel, provisional: provisional,
-                    fitsOriginal: originalWidthCheck(expectsTranslation: expectsTranslation,
-                                                     hasSpeaker: speakerLabel != nil))
+    /// Finished sentence, cleaned. It morphs its live line in place.
+    func applyCommit(id: UUID, source: AudioSourceType, english: String, expectsTranslation: Bool) {
+        band.commit(id: id, source: source, english: english, expectsTranslation: expectsTranslation,
+                    fitsOriginal: originalWidthCheck(expectsTranslation: expectsTranslation))
     }
 
-    private func originalWidthCheck(expectsTranslation: Bool, hasSpeaker: Bool = false) -> (String) -> Bool {
+    /// Late speaker name, shown in the column kept free for it.
+    func applySpeaker(id: UUID, label: String) {
+        band.setSpeaker(id: id, label: label)
+    }
+
+    private func originalWidthCheck(expectsTranslation: Bool) -> (String) -> Bool {
         let secondary = showSecondLine && expectsTranslation && primaryLineOnTop != .original
         let font = NSFont.systemFont(ofSize: fontSize * (secondary ? 0.82 : 1), weight: .semibold)
-        let speakerWidth = showSpeakerSlot || hasSpeaker
+        let speakerWidth = showSpeakerSlot
             ? CaptionTheme.speakerSlotWidth + CaptionTheme.Metric.gutterSpacing : 0
         let width = max(12, textWidth - speakerWidth - CaptionTheme.Metric.gutterSpacing
                         - CaptionTheme.Metric.dotSize - 8)
@@ -83,40 +83,29 @@ final class OverlayModel: ObservableObject {
     }
 
     /// Accurate translation for a finalized sentence.
-    func applyTranslation(key: UUID, text: String) {
-        band.translation(key: key, text: text)
+    func applyTranslation(id: UUID, text: String) {
+        band.translation(id: id, text: text)
     }
 
     /// Prefix-stable live translation for the in-progress slot.
-    func applyInterimTranslation(utteranceId: UUID, text: String) {
-        band.interimTranslation(utteranceId: utteranceId, text: text)
+    func applyInterimTranslation(id: UUID, text: String) {
+        band.interimTranslation(id: id, text: text)
     }
 
-    /// Drop an in-progress slot whose utterance produced nothing usable.
-    func applyDiscard(utteranceId: UUID) {
-        band.discard(utteranceId: utteranceId)
+    /// Drop an in-progress slot whose sentence produced nothing usable.
+    func applyDiscard(id: UUID) {
+        band.discard(id: id)
     }
 
-    func addPresentedSpeakerGroup(
-        utteranceId: UUID, key: UUID, original: String, speaker: String?, isLast: Bool
-    ) {
-        band.addPresentedSpeakerGroup(utteranceId: utteranceId, key: key,
-                                      original: original, speaker: speaker, isLast: isLast)
+    func togglePin() {
+        band.togglePin()
+        // After the meeting there are no live captions to go back to.
+        if !isPinned, listenState == .idle { band.clear() }
     }
-
-    func previewOriginalFinal(utteranceId: UUID, text: String, expectsTranslation: Bool) {
-        band.previewOriginalFinal(utteranceId: utteranceId, text: text,
-                                  fitsOriginal: originalWidthCheck(expectsTranslation: expectsTranslation))
-    }
-
-    func togglePin() { band.togglePin() }
 
     func clear() {
         band.clear()
     }
-
-    /// Latest finalized line (used by the copy action).
-    var latest: BandLine? { band.latestFinal }
 }
 
 /// Callbacks the SwiftUI overlay invokes back into the `OverlayController`.
@@ -173,9 +162,8 @@ private extension View {
                 .stroke(border, lineWidth: pinned ? 1.5 : 1)
         )
         .shadow(color: .black.opacity(0.5), radius: 11, x: 2, y: 4)
-        // Room below for the shadow, which falls 4 pt down with an 11 pt blur.
-        // The control strip is above the scrim again, so there is nothing under
-        // it to catch the shadow and the panel's own edge would clip it.
+        // Room for the shadow, which falls 4 pt down with an 11 pt blur and would be
+        // clipped by the panel's own edge. The control strip uses the same room below.
         .padding(.horizontal, OverlayChrome.side)
         .padding(.top, OverlayChrome.top)
         .padding(.bottom, bottomInset)
@@ -274,17 +262,10 @@ private struct BandLineView: View {
     /// its second line hangs below the first baseline and makes the whole row
     /// taller, which opens a blank gap between the English and the Chinese —
     /// exactly the vertical jump this band is built to avoid. As a column it
-    /// spans both rows instead: two
-    /// lines of 10 pt label are shorter than two caption rows, so it stops
-    /// driving the height at all.
+    /// spans both rows instead, and two lines of 10 pt label are shorter than two
+    /// caption rows, so it does not drive the height at all.
     ///
-    /// It also deletes `secondRowIndent`. The translation lines up with the text
-    /// above it because they are in the same column now, rather than because a
-    /// padding was computed to match the gutter — which had to be kept in step by
-    /// hand, and had already been wrong once.
-    /// One caption unit, as tall as its own text — the two rows adjacent, with
-    /// nothing reserved between them.
-    ///
+    /// The unit is as tall as its own text, with nothing reserved between the rows.
     /// The original and its translation wrap together at the configured font
     /// sizes. The viewport clips old paragraphs at its top, never a text tail
     /// with a separate one-row limit.
@@ -330,7 +311,7 @@ private struct BandLineView: View {
     @ViewBuilder
     private var speakerLabel: some View {
         if reservesSpeakerSlot {
-            CaptionSpeakerLabel(name: line.speakerLabel ?? (line.source == .system ? "系統音訊" : "麥克風"),
+            CaptionSpeakerLabel(name: line.speakerLabel ?? (line.source == .system ? "系統 System" : "麥克風 Mic"),
                                 reservesSpace: true)
         }
     }
@@ -343,32 +324,22 @@ private struct BandLineView: View {
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(rows.indices, id: \.self) { index in
                 let open = line.isOpen && index == rows.count - 1
-                ZStack(alignment: .topLeading) {
-                    if reservesSpeakerSlot {
-                        // Reserve the same two-line height before a late label
-                        // arrives. The name sits in the existing column.
-                        CaptionSpeakerLabel(name: index > 0 ? line.originalSpeakerLabels[index] ?? "" : "",
-                                            reservesSpace: true)
-                            .offset(x: -CaptionTheme.speakerSlotWidth - CaptionTheme.Metric.gutterSpacing)
-                            .frame(width: 0, alignment: .leading)
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        Text(rows[index])
-                            .font(font.weight(.semibold))
-                            .contentTransition(.identity)
-                            .foregroundStyle(color)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .overlay(alignment: .bottom) {
-                                if open {
-                                    DottedUnderline()
-                                        .stroke(style: StrokeStyle(lineWidth: 1.5, dash: [1.5, 2.5]))
-                                        .foregroundStyle(Color(hex: 0xF5F5F7).opacity(0.3))
-                                        .frame(height: 1.5)
-                                        .offset(y: 3)
-                                }
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(rows[index])
+                        .font(font.weight(.semibold))
+                        .contentTransition(.identity)
+                        .foregroundStyle(color)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .overlay(alignment: .bottom) {
+                            if open {
+                                DottedUnderline()
+                                    .stroke(style: StrokeStyle(lineWidth: 1.5, dash: [1.5, 2.5]))
+                                    .foregroundStyle(Color(hex: 0xF5F5F7).opacity(0.3))
+                                    .frame(height: 1.5)
+                                    .offset(y: 3)
                             }
-                        if open { BlinkingCaret(height: fontSize * 0.95, animated: !reduceMotion) }
-                    }
+                        }
+                    if open { BlinkingCaret(height: fontSize * 0.95, animated: !reduceMotion) }
                 }
                 .transition(reduceMotion ? .identity : .move(edge: .bottom))
             }
@@ -439,7 +410,7 @@ private struct PinnedBanner: View {
     var body: some View {
         HStack(spacing: 7) {
             Text("📌").font(.system(size: 11))
-            Text(pending > 0 ? "已釘選 · 捲動暫停 +\(pending)" : "已釘選 · 捲動暫停，方便閱讀")
+            Text("已釘選 Pinned\(pending > 0 ? " +\(pending)" : "") · ⌃⌥P 取消釘選 Unpin")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(Color(hex: 0xFFB340))
         }
@@ -472,7 +443,7 @@ private struct ListeningPill: View {
             BreathingDot(color: CaptionTheme.Palette.mic, size: 7).frame(width: 7, height: 7)
         case .loading, .warming:
             BreathingDot(color: CaptionTheme.Palette.accentSystem, size: 7).frame(width: 7, height: 7)
-        case .failed:
+        case .failed, .noSource:
             Circle().fill(.orange).frame(width: 7, height: 7)
         case .idle:
             Circle().fill(CaptionTheme.Palette.inkTertiary).frame(width: 7, height: 7)
@@ -484,6 +455,7 @@ private struct ListeningPill: View {
         case .listening: return "聆聽中… Listening"
         case .loading:   return "準備模型… Preparing"
         case .warming:   return "模型載入中 Loading model"
+        case .noSource:  return "沒有音訊來源 No source"
         case .failed:    return "模型載入失敗 Model load failed"
         case .idle:      return "待命 Idle"
         }
@@ -500,8 +472,10 @@ private struct OverlayControlBar: View {
         HStack(spacing: 2) {
             dragHandle
             divider
+            controlButton("📌", size: 12, color: Color(hex: 0xC9CDD4)) { model.togglePin() }
+                .help(model.isPinned ? "取消釘選 Unpin ⌃⌥P" : "釘選目前字幕 Pin these captions ⌃⌥P")
             controlButton("↺", size: 14, color: Color(hex: 0xC9CDD4)) { actions.onReset() }
-                .help("回復預設位置與外觀 Reset position and appearance")
+                .help("回復預設位置 Reset position")
         }
         .padding(4)
         .background(Color(hex: 0x26262B).opacity(0.96), in: RoundedRectangle(cornerRadius: 11))
@@ -583,7 +557,7 @@ private struct OverlayRootView: View {
     ///
     /// Generous against the controls' own size — the scrim's shadow padding sits
     /// below them and a press just off a button should still land.
-    static let controlCornerSize = CGSize(width: 120, height: 76)
+    static let controlCornerSize = CGSize(width: 156, height: 76)
 
     var body: some View {
         content
@@ -599,8 +573,10 @@ private struct OverlayRootView: View {
     /// band doubles as the "captions will appear here" affordance) or content
     /// remains on screen (e.g. pinned for reading after the meeting ended).
     private var showBand: Bool {
-        model.listenState == .listening || model.listenState == .warming || model.listenState == .failed
-            || model.band.hasContent
+        switch model.listenState {
+        case .listening, .warming, .noSource, .failed: true
+        case .idle, .loading: model.band.hasContent
+        }
     }
 
     @ViewBuilder
@@ -712,10 +688,13 @@ private struct OverlayRootView: View {
             case .warming:
                 BreathingDot(color: CaptionTheme.Palette.accentSystem, animated: !model.reduceMotion, size: 6)
                     .frame(width: 6, height: 6)
-                Text("模型載入中…請等候辨識就緒再說話")
+                Text(model.warmingNote)
             case .failed:
                 Circle().fill(.orange).frame(width: 6, height: 6)
-                Text("模型載入失敗 · 請回主視窗結束後重試")
+                Text("模型載入失敗，請在主視窗按「結束」再開始\nModel load failed. Press Stop in the main window, then Start.")
+            case .noSource:
+                Circle().fill(.orange).frame(width: 6, height: 6)
+                Text("沒有音訊來源 No source")
             case .listening:
                 BreathingDot(color: CaptionTheme.Palette.mic, animated: !model.reduceMotion, size: 6)
                     .frame(width: 6, height: 6)
@@ -760,18 +739,12 @@ private final class PassthroughHostingView<Content: View>: NSHostingView<Content
 
 /// A panel AppKit is not allowed to reposition.
 ///
-/// **This is why the bottom edge moved, and only at three lines.** Every
-/// `setFrame` goes through `constrainFrameRect(_:to:)`, whose job is to keep a
+/// Every `setFrame` goes through `constrainFrameRect(_:to:)`, whose job is to keep a
 /// window's title bar reachable — and the way it does that is to **push the
 /// window down** when its top would rise above the screen's visible area. The
 /// overlay has no title bar and is anchored by its bottom edge, so that is
-/// precisely the wrong correction: the anchor the user placed slides downward,
+/// precisely the wrong correction: the anchor the user placed would slide downward,
 /// by exactly as much as the box grew.
-///
-/// It bites by height, which is why one and two captions were fine and three
-/// were not — three is the first setting tall enough to reach the top of the
-/// space above the anchor. Nothing in this file could have prevented it, because
-/// the frame this class computes was already right; AppKit changed it afterwards.
 ///
 /// Returning the rect unchanged is the documented way to opt out. The overlay
 /// keeps itself on screen anyway: `applyContentSize` clamps the origin to the
@@ -791,16 +764,13 @@ private final class UnconstrainedPanel: NSPanel {
 @MainActor
 final class OverlayController {
 
-    private static let log = Logger(subsystem: "dev.flowtranslate.app", category: "overlay")
-
     let model = OverlayModel()
 
-    /// Caller hooks: persist a moved position / a font step / a reset-to-defaults.
+    /// Caller hooks: persist a moved position, or forget it on reset.
     var onPositionChanged: ((CGPoint) -> Void)?
     var onReset: (() -> Void)?
 
     private var panel: NSPanel?
-    private var hostingView: PassthroughHostingView<OverlayRootView>?
     private var globalMonitor: Any?
     private var localMonitor: Any?
 
@@ -860,7 +830,7 @@ final class OverlayController {
         model.opacity = s.overlayOpacity
         model.showSecondLine = s.secondCaptionEnabled
         model.primaryLineOnTop = s.primaryLineOnTop
-        model.historyLineCount = s.historyLineCount
+        model.historyLineCount = s.overlayHistoryCount
         model.interimStyle = s.interimStyle
         model.showSpeakerSlot = s.diarizationEnabled
         model.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -893,7 +863,6 @@ final class OverlayController {
         hosting.sizingOptions = []   // only applyContentSize may resize the panel
         hosting.controlsVisible = { [weak self] in self?.model.showControls ?? false }
         hosting.canScrollCaptions = { [weak self] in self?.canScrollCaptions ?? false }
-        self.hostingView = hosting
 
         let panel = UnconstrainedPanel(
             contentRect: NSRect(x: 0, y: 0, width: CaptionTheme.Metric.overlayTotalWidth, height: 120),

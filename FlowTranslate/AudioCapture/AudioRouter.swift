@@ -1,5 +1,6 @@
 import Foundation
 import FlowTranslateCore
+import os
 
 /// Multi-source audio routing: aggregates microphone and system-audio capture
 /// into one source-tagged stream (contracts/audio-capture.md, T030).
@@ -14,11 +15,17 @@ public final class AudioRouter: AudioRouting, @unchecked Sendable {
     public var activeSources: Set<AudioSourceType> { sourceLock.withLock { enabledSources } }
     private let handlerLock = NSLock()
     private var chunkHandler: ((AudioChunk) -> Void)?
+    private var stoppedHandler: ((AudioSourceType, Bool) -> Void)?
     public var onChunk: ((AudioChunk) -> Void)? {
         get { handlerLock.withLock { chunkHandler } }
         set { handlerLock.withLock { chunkHandler = newValue } }
     }
+    public var onSourceStopped: ((_ source: AudioSourceType, _ byUser: Bool) -> Void)? {
+        get { handlerLock.withLock { stoppedHandler } }
+        set { handlerLock.withLock { stoppedHandler = newValue } }
+    }
     private let clock = SessionAudioClock()
+    private static let log = Logger(subsystem: "dev.flowtranslate.app", category: "audio")
 
     public func beginSession() { clock.begin() }
 
@@ -94,6 +101,11 @@ public final class AudioRouter: AudioRouting, @unchecked Sendable {
                                         timestamp: self.clock.relativeTime(for: chunk.timestamp))
             self.onChunk?(self.boost(normalized))
         }
+        capturer.onStopped = { [weak self] byUser in
+            guard let self, self.sourceLock.withLock({ self.sourceTokens[source] == token }) else { return }
+            self.disable(source)
+            self.onSourceStopped?(source, byUser)
+        }
         do {
             try await capturer.start()
             let accepted = sourceLock.withLock {
@@ -115,7 +127,11 @@ public final class AudioRouter: AudioRouting, @unchecked Sendable {
             }
             capturer.stop()
             if ownsSource { gainLock.withLock { processors[source] = nil } }
-            throw error
+            if error is AudioCaptureError || error is CancellationError { throw error }
+            // A system error code tells the user nothing.
+            Self.log.error("\(source.rawValue, privacy: .public) failed: \(String(reflecting: error), privacy: .public)")
+            throw source == .microphone
+                ? AudioCaptureError.microphoneFailed : AudioCaptureError.systemAudioUnavailable
         }
     }
 

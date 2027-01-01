@@ -36,11 +36,9 @@ struct SelfCorrectionCuesTests {
 
     /// One correction is one cue, however many bare cues its compound contains.
     ///
-    /// "actually no" used to score twice — once as the phrase and once for the
-    /// `actually` inside it — which doubled the deletion allowance, doubled the
-    /// per-cue edit bonus and took `dropAllowance` from one to two. The gate then
-    /// accepted repairs that had deleted about twice what one self-correction
-    /// licenses.
+    /// Scoring "actually no" twice — once as the phrase and once for the
+    /// `actually` inside it — doubles the deletion allowance and the per-cue edit
+    /// bonus, so the gate accepts twice what one self-correction licenses.
     @Test("a compound cue is not counted twice")
     func compoundCuesAreCountedOnce() {
         #expect(SelfCorrectionCues.count(in: "use uploadChunk, actually no, use uploadBlock") == 1)
@@ -462,24 +460,35 @@ struct TranscriptRepairPromptTests {
     }
 
     /// An example the gate would reject is teaching the model to fail, and
-    /// nothing else would ever catch it.
+    /// nothing else would ever catch it. Read out of the prompt itself, so an
+    /// example added later is checked too.
     @Test("every worked example passes the gate")
     func examplesSurviveTheirOwnGate() {
-        let pairs = [
-            ("幫我在 Sources/Uploader.swift 加上從試機制\n測試藥過",
-             "幫我在 Sources/Uploader.swift 加上重試機制。\n測試要過。"),
-            ("add a retry to teh uploader it fials on 5xx erors",
-             "Add a retry to the uploader; it fails on 5xx errors."),
-            ("把會議訂在週二下午兩點 啊不對 改成週三早上十點",
-             "把會議訂在週三早上十點。"),
-            ("use uploadChunk for this no wait use uploadBlock",
-             "Use uploadBlock for this."),
-        ]
+        let pairs = TranscriptRepairPrompt.examples(mergesSelfCorrections: true)
+            .components(separatedBy: "In:\n").dropFirst()
+            .compactMap { example -> (String, String)? in
+                let halves = example.components(separatedBy: "\nOut:\n")
+                guard halves.count == 2,
+                      let output = halves[1].components(separatedBy: "\n(").first
+                else { return nil }
+                return (halves[0], output)
+            }
+        #expect(pairs.count == 9)
         for (original, corrected) in pairs {
-            #expect(
-                PassageRepairGate.rejection(original: original, corrected: corrected) == nil,
-                "\(original) → \(corrected)"
-            )
+            let rejection = PassageRepairGate.rejection(original: original, corrected: corrected)
+            // `.unchanged` is the right answer for the example with nothing wrong.
+            #expect(rejection == nil || (rejection == .unchanged && original == corrected),
+                    "\(String(describing: rejection)): \(original) → \(corrected)")
+        }
+    }
+
+    /// The gate rejects any added line, so asking for one costs the whole pass.
+    @Test("the prompt does not ask for a layout the gate refuses")
+    func noListLayoutIsRequested() {
+        for merges in [true, false] {
+            let prompt = TranscriptRepairPrompt.system(origin: .speech, mergesSelfCorrections: merges)
+            #expect(!prompt.contains("lay it out as a list"))
+            #expect(prompt.contains("SAME LINES"))
         }
     }
 
@@ -673,14 +682,9 @@ struct RepairPromptContextTests {
     }
 }
 
-/// Writing a spoken Chinese numeral as a digit is a normalization, and the gate
-/// used to reject the whole passage for it.
-///
-/// Seen in the field as `fallback=numberInvented sentences=1` on a 26-character
-/// dictation with no digit in it anywhere: the speaker said a number in
-/// characters, the model wrote it in digits, and `digitRuns` — which counts
-/// positional digits only, so that 幫我看一下 is not read as containing a number —
-/// saw a run appear from nowhere.
+/// Writing a spoken Chinese numeral as a digit is a normalization, not an invented
+/// number. `digitRuns` counts positional digits only, so that 幫我看一下 is not read
+/// as containing a number, and sees such a digit appear from nowhere.
 @Suite("Chinese numerals written as digits")
 struct ChineseNumeralNormalizationTests {
 
@@ -701,11 +705,40 @@ struct ChineseNumeralNormalizationTests {
 
     /// The repair the gate was throwing away.
     @Test func normalizingASpokenNumberIsAccepted() {
-        let spoken = "timeout 設成三十秒 然後 重試三次"
-        let tidied = "timeout 設成 30 秒，重試 3 次。"
-        #expect(PassageRepairGate.rejection(original: spoken, corrected: tidied)
-            != .numberInvented,
-            "\(String(describing: PassageRepairGate.rejection(original: spoken, corrected: tidied)))")
+        for (spoken, tidied) in [
+            ("timeout 設成三十秒 然後 重試三次", "timeout 設成 30 秒，然後重試 3 次。"),
+            ("把上傳器的 timeout 設成三十秒 這樣比較保險", "把上傳器的 timeout 設成30秒，這樣比較保險。"),
+        ] {
+            let rejection = PassageRepairGate.rejection(original: spoken, corrected: tidied)
+            #expect(rejection == nil, "\(String(describing: rejection)): \(tidied)")
+        }
+    }
+
+    /// One number said both ways is one digit and one word, and the digit has to
+    /// answer for itself.
+    @Test(arguments: [
+        ("把版本升到 2 兩個測試都要過", "把版本升到 2，兩個測試都要過。"),
+        ("這個功能分 3 個步驟 第三步最難", "這個功能分 3 個步驟，第三步最難。"),
+        ("第 1 個檔案先看一下", "第 1 個檔案先看一下。"),
+    ])
+    func aNumberSaidBothWaysIsNotADroppedNumber(_ spoken: String, _ tidied: String) {
+        let rejection = PassageRepairGate.rejection(original: spoken, corrected: tidied)
+        #expect(rejection == nil, "\(String(describing: rejection))")
+    }
+
+    @Test(arguments: [
+        ("留 5 秒緩衝 五個測試都要過", "留緩衝，五個測試都要過。", PassageRepairGate.Rejection.numbersDropped),
+        ("把版本升到 2 兩個測試都要過", "把版本升到 3，兩個測試都要過。", .numberInvented),
+        ("上傳失敗的時候重試 3 次 三次都失敗才報錯", "上傳失敗的時候重試 5 次，三次都失敗才報錯。", .numberInvented),
+        // The same digits in another order: only the whole version says so.
+        ("把版本從 1.4.2 升到 2.0.1 然後發布到測試環境", "把版本從 1.2.4 升到 2.0.1，然後發布到測試環境。", .identifierInvented),
+        ("把 timeout 從 1.2 秒改成 3.4 秒 然後重新跑測試", "把 timeout 從 1.3 秒改成 2.4 秒，然後重新跑測試。", .identifierInvented),
+        ("the values 1 5 and 7 are the limits on this machine", "The values 1.5 and 7 are the limits on this machine.", .identifierInvented),
+    ])
+    func aRealNumberChangeIsStillRejected(
+        _ spoken: String, _ tidied: String, _ expected: PassageRepairGate.Rejection
+    ) {
+        #expect(PassageRepairGate.rejection(original: spoken, corrected: tidied) == expected)
     }
 
     /// And an actual invention is still caught: 30 was said, 50 was not.
@@ -737,3 +770,98 @@ struct ChineseNumeralNormalizationTests {
 
 }
 
+/// The repair prompt asks for these, so the gate must not throw them away as
+/// an invented identifier because only the corrected spelling looks like one.
+@Suite("Restoring a dictated name")
+struct DictatedNameTests {
+
+    private func rejection(_ original: String, _ corrected: String) -> PassageRepairGate.Rejection? {
+        PassageRepairGate.rejection(original: original, corrected: corrected)
+    }
+
+    @Test(arguments: [
+        ("call the api again when the upload fails", "Call the API again when the upload fails."),
+        ("push the branch to github before lunch", "Push the branch to GitHub before lunch."),
+        ("return the result as json not as text", "Return the result as JSON, not as text."),
+        ("add a retry to sources uploader dot swift", "Add a retry to Sources/Uploader.swift."),
+        // Chinese has no spaces, so the name sits against its neighbours.
+        ("幫我把github的json格式改掉 然後api也要一起改", "幫我把GitHub的JSON格式改掉，然後API也要一起改。"),
+        ("這個 api 要改 記得推到 github", "這個 API 要改，記得推到 GitHub。"),
+    ])
+    func restoringTheSpellingIsAccepted(_ original: String, _ corrected: String) {
+        let reason = rejection(original, corrected)
+        #expect(reason == nil, "\(String(describing: reason))")
+    }
+
+    @Test(arguments: [
+        // Changed to a different name.
+        ("use uploadChunk for the large files in this folder",
+         "Use uploadBlock for the large files in this folder."),
+        ("幫我把github的json格式改掉 然後api也要一起改", "幫我把GitLab的JSON格式改掉，然後API也要一起改。"),
+        // Never said at all.
+        ("add a retry to the uploader it fails a lot on transient errors",
+         "Add a retry to RetryPolicy.swift; the uploader fails on transient errors."),
+        // Both words were said, but not as one name.
+        ("retry the upload, and check the policy with the team first",
+         "RetryPolicy the upload, and check it with the team first."),
+        ("把 retry 的邏輯搬到 policy 裡面比較好維護", "把 RetryPolicy 的邏輯搬到裡面比較好維護。"),
+    ])
+    func anInventedNameIsStillRejected(_ original: String, _ corrected: String) {
+        #expect(rejection(original, corrected) == .identifierInvented)
+    }
+
+    /// Asked of the rule alone: two dropped "dot"s on a line this short already
+    /// exceed the deletion allowance.
+    @Test("a name that starts with a dot can be dictated")
+    func dotNamesAreKnown() {
+        #expect(PassageRepairGate.identifiers(in: "Add .env to .gitignore") == ["env", "gitignore"])
+        #expect(PassageRepairGate.spokenNames(in: "add dot env to dot git ignore")
+            .isSuperset(of: ["env", "gitignore"]))
+    }
+
+    @Test("a dropped name is still rejected, with or without spaces around it")
+    func aDroppedNameIsStillRejected() {
+        #expect(rejection("把 OrderRepository 的查詢改掉就好 其他先不要動",
+                          "把這個的查詢改掉就好，其他先不要動。") == .identifiersDropped)
+        #expect(rejection("把OrderRepository的查詢改掉就好 其他先不要動",
+                          "把這個的查詢改掉就好，其他先不要動。") == .identifiersDropped)
+    }
+
+    @Test("a dropped prohibition is still rejected")
+    func aDroppedProhibitionIsStillRejected() {
+        #expect(rejection("改一下 api 的回傳格式 但是不要動到 github 的設定",
+                          "改一下 API 的回傳格式，但是動到 GitHub 的設定。") == .negationLost)
+    }
+
+    /// The opener is a sign of a model talking about its answer only when the
+    /// speaker did not open the same way.
+    @Test(arguments: [
+        ("以下是這次要改的三個重點 請大家先看過", "以下是這次要改的三個重點，請大家先看過。"),
+        ("no changes to the public api please just fix the parser",
+         "No changes to the public API please, just fix the parser."),
+        ("here is the plan for the next release we ship on friday",
+         "Here is the plan for the next release: we ship on Friday."),
+        ("sure add a retry to the uploader and run the tests",
+         "Sure, add a retry to the uploader and run the tests."),
+    ])
+    func anOpenerTheSpeakerSaidIsKept(_ original: String, _ corrected: String) {
+        let reason = rejection(original, corrected)
+        #expect(reason == nil, "\(String(describing: reason))")
+        let line = PromptRepairGate.rejection(original: original, corrected: corrected)
+        #expect(line == nil, "\(String(describing: line))")
+    }
+
+    @Test(arguments: [
+        ("這次要改的三個重點 請大家先看過", "以下是這次要改的三個重點，請大家先看過。"),
+        ("add a retry to the uploader please", "Here is the corrected line: add a retry to the uploader."),
+        // The speaker opened with the words, and the model still added its own.
+        ("以下是這次要改的三個重點 請大家先看過", "以下是修正後的內容：以下是這次要改的三個重點，請大家先看過。"),
+        ("make sure the tests pass before you merge it", "Sure, make sure the tests pass before you merge it."),
+        ("sure add a retry to the uploader and run the tests again",
+         "Sure, here is the corrected line: add a retry to the uploader and run the tests again."),
+    ])
+    func anOpenerTheModelAddedIsStillMeta(_ original: String, _ corrected: String) {
+        #expect(rejection(original, corrected) == .meta)
+        #expect(PromptRepairGate.rejection(original: original, corrected: corrected) == .meta)
+    }
+}

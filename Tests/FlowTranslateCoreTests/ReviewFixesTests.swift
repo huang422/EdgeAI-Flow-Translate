@@ -138,50 +138,10 @@ struct AutoFixTests {
     }
 }
 
-/// `self?.method() ?? default` where the method itself returns an optional.
-///
-/// This shape reported every success as a failure: optional chaining produces
-/// `String??`, and `??` collapses both levels, so a method returning nil for
-/// "no error" had that nil replaced by the failure string. The prompt features
-/// reported "model unavailable" on every successful load because of it.
-@Suite("Optional collapse")
-struct OptionalCollapseTests {
-
-    private final class Owner {
-        var fails = false
-        func ensureReady() async -> String? { fails ? "failed" : nil }
-    }
-
-    @Test("the collapsing shape turns success into failure")
-    func theBrokenShape() async {
-        let owner: Owner? = Owner()
-        let broken: () async -> String? = { [weak o = owner] in
-            await o?.ensureReady() ?? "cancelled"
-        }
-        // Success, and yet a message comes back.
-        #expect(await broken() == "cancelled")
-    }
-
-    @Test("separating the two cases reports success as success")
-    func theFixedShape() async {
-        let owner: Owner? = Owner()
-        let fixed: () async -> String? = { [weak o = owner] in
-            guard let o else { return "cancelled" }
-            return await o.ensureReady()
-        }
-        #expect(await fixed() == nil)
-
-        owner?.fails = true
-        #expect(await fixed() == "failed")
-    }
-}
-
 /// A switched-off rule category must not exist for the project at all.
 ///
-/// The toggle used to apply at sync time only, so the model was still offered
-/// every symbol and the compressor could still emit one — which then failed to
-/// resolve, and `effectiveMode` downgrades on *any* unresolved symbol. Turning
-/// off one category therefore disabled symbols for the whole prompt.
+/// `effectiveMode` downgrades on *any* unresolved symbol, so a symbol from a
+/// switched-off category would disable symbols for the whole prompt.
 @Suite("Rule category scope")
 struct RuleCategoryScopeTests {
 

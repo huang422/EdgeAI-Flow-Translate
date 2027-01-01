@@ -71,13 +71,9 @@ enum DictationEngineFactory {
     /// third language recognized correctly would then be repaired by a Qwen
     /// prompt that has never been asked to keep it.
     ///
-    /// It also cost something real. The two engines had two different code sets
-    /// (`zh-CN` for Nemotron, `zh-TW` for Apple), so switching engine left the
-    /// stored value matching no row — and `refreshDictationLanguages` then
-    /// "repaired" it to whatever sorted first in a fifty-entry list. One set of
-    /// codes for both engines is what stops that; where a code has to differ for
-    /// the model's sake, `PromptDictation.language(for:engine:)` translates it at
-    /// the point of use, which is the one place that knows the engine.
+    /// One set of codes also keeps the stored choice valid when the engine changes.
+    /// Where a code has to differ for the engine's sake,
+    /// `ResolvedDictationEngine.recognizerLanguage` translates it at the point of use.
     ///
     /// Only `installed` differs between the engines, because only the built-in
     /// one can answer it per language.
@@ -89,10 +85,7 @@ enum DictationEngineFactory {
             if #available(macOS 26.0, *) {
                 // **No 混說 row.** `DictationTranscriber` takes exactly one locale
                 // for a whole session — the SDK offers no multi-locale form — so
-                // the option could never do what its name says here. It resolved
-                // to the Mac's interface language instead, silently, as the
-                // default, which is the single largest thing that made this engine
-                // recognize worse than the system's own dictation. An option that
+                // the option could never do what its name says here. An option that
                 // cannot be honoured is worse than one option fewer.
                 let offered = DictationLanguage.options.filter { $0.code != "auto" }
                 let installed = await AppleDictationEngine.installedLanguages(
@@ -124,7 +117,7 @@ struct DictationLanguage: Identifiable, Hashable {
     ///
     /// `zh-TW` is the stored code even though no Nemotron variant carries that
     /// tag: it is what the user actually picked, and the built-in recognizer
-    /// takes it verbatim. `PromptDictation.language(for:engine:)` rewrites it to
+    /// takes it verbatim. `recognizerLanguage(stored:)` rewrites it to
     /// `zh-CN` for Nemotron, whose only Mandarin ship is the Simplified one, and
     /// `TraditionalChineseGuard` normalizes the script afterwards.
     /// Labelled `中文 English`, the form every control in this app uses.

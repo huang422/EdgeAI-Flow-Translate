@@ -12,6 +12,7 @@ struct SettingsView: View {
     @ObservedObject var vm: CaptureViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var confirmUninstall = false
+    @State private var confirmRulebookReset = false
     /// Result of the last dictation-permissions reset, or nil if not run yet.
     /// `tccutil` reports success or failure per service and the user cannot see
     /// either otherwise — the entries it removes are invisible until the next
@@ -19,7 +20,7 @@ struct SettingsView: View {
     @State private var promptPermissionsReset: Permissions.ResetReport?
     /// The same, for the captions page's own reset.
     @State private var captionPermissionsReset: Permissions.ResetReport?
-    /// "Loads N rules · N lines · ≈N tokens per session", recomputed only when
+    /// "N rules · N lines · ≈N tokens", recomputed only when
     /// the inputs to it change.
     @State private var rulebookCost = ""
     /// Whether the built-in recognizer is usable, held in state so the row
@@ -51,46 +52,75 @@ struct SettingsView: View {
 
     private static let tiers = ["560ms", "1120ms", "2240ms"]
 
-    /// Which tiers are ready and which would cost a download, for the CURRENT
-    /// language. Every latency tier is a separate ~600 MB model, and Latin and
-    /// multilingual are separate sets again — so switching language changes
-    /// every answer here. Without this the first hint you get is a surprise
-    /// download prompt AFTER you've already switched.
-    private var tierStatus: (text: String, complete: Bool)? {
+    /// Which tiers would cost a download, for the CURRENT language. Every latency tier is
+    /// a separate model, and Latin and multilingual are separate sets again, so switching
+    /// language changes every answer here.
+    private var tierStatus: (text: String, isProblem: Bool)? {
         guard let cachedTiers else { return nil }
-        let ready = Self.tiers.filter(cachedTiers.contains)
         let missing = Self.tiers.filter { !cachedTiers.contains($0) }
         guard !missing.isEmpty else {
-            return ("Models: all three tiers are downloaded for this language.", true)
+            return ("這個語言的三種模型都已下載。\nAll three models for this language are downloaded.", false)
         }
-        var s = "Models: "
-        if !ready.isEmpty { s += ready.joined(separator: ", ") + " ready · " }
-        s += missing.joined(separator: ", ")
-            + (missing.count == 1 ? " needs" : " each need")
-            + " a ~600 MB download, fetched on the next Start."
-        return (s, false)
+        let isNeeded = missing.contains(settings.asrTier)
+        let names = missing.joined(separator: ", ")
+        return (isNeeded
+            ? "\(settings.asrTier) 尚未下載，約 650 MB，下次開始時下載。\n\(settings.asrTier) is not downloaded. The next Start fetches about 650 MB."
+            : "未下載：\(names)，選用時各約 650 MB。\nNot downloaded: \(names). About 650 MB each when picked.", isNeeded)
     }
 
-    /// Segmented "visible lines" (1/2/3) maps to `historyLineCount` (0/1/2 = now + N).
+    /// Segmented "visible lines" (1/2/3) maps to `overlayHistoryCount` (0/1/2 = now + N).
     private var visibleLines: Binding<Int> {
-        Binding(get: { settings.historyLineCount + 1 },
-                set: { settings.historyLineCount = max(0, min(2, $0 - 1)) })
+        Binding(get: { settings.overlayHistoryCount + 1 },
+                set: { settings.overlayHistoryCount = max(0, min(2, $0 - 1)) })
+    }
+
+    /// One short line in each language. Details belong in the README.
+    private func note(_ chinese: String, _ english: String) -> some View { note(chinese + "\n" + english) }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     /// Explains the active translation-engine behavior for the current settings.
-    private var engineHint: String {
+    private var engineHint: some View {
         if settings.firstLanguage == "auto" {
-            return "Auto-detect always uses the on-device Qwen model "
-                + "(Apple Translation can't auto-detect the source language)."
+            return note("自動偵測語言時固定使用 Qwen，每句說完才翻譯。",
+                        "Auto-detect always translates with Qwen, after each sentence.")
         }
         switch settings.translationEngine {
         case .system:
-            return "Prefers Apple's on-device translation (fastest); unsupported "
-                + "language pairs automatically fall back to the Qwen model."
+            return note("邊說邊翻，句子結束後換成較準的譯文（macOS 26.4 起）。不支援的語言改用 Qwen。",
+                        "Follows the speech, then refines each finished sentence once (macOS 26.4+). Falls back to Qwen.")
         case .qwen:
-            return "Always uses the on-device Qwen model (context-aware quality; "
-                + "loads into memory on the first translation)."
+            return note("每句說完才翻譯，會參考前文，約占 2.3 GB 記憶體。",
+                        "Translates each finished sentence with its context. Uses about 2.3 GB of memory.")
         }
+    }
+
+    /// Rules per category, for the book that will actually be installed: the user's
+    /// edited one, not `PromptStdlib.all`.
+    @State private var ruleCounts: [RuleCategory: Int] = [:]
+
+    private func refreshRulebookCost() {
+        // Read the book ONCE: it is decoded out of `UserDefaults` when the Prompt
+        // tab has never been opened, and this runs on appear and on three
+        // separate `onChange` handlers.
+        let book = vm.activePromptRulebookIgnoringCategories
+        let selected = book.filtered(to: settings.promptRuleCategories)
+        // Rendered for the selected agent too: Claude's fuller phrasing and
+        // Codex's short declaratives are different files with different costs,
+        // and this is the number that says how much every session pays.
+        let file = PromptRenderer.renderRulebook(
+            selected, language: settings.promptOutputLanguage,
+            backend: settings.promptLayout.backend
+        ).content
+        rulebookCost = "共 \(selected.rules.count) 條規則 rules · \(file.components(separatedBy: "\n").count) 行 lines · "
+            + "每次 session ≈\(TokenEstimator.estimate(file)) tokens"
+        // The unfiltered book, so each row shows how many rules that category
+        // would add rather than how many are switched on right now.
+        ruleCounts = Dictionary(
+            uniqueKeysWithValues: RuleCategory.allCases.map { ($0, book.rules(in: $0).count) }
+        )
     }
 
     /// Chooses which rule categories get installed into the project.
@@ -101,41 +131,6 @@ struct SettingsView: View {
     /// project cannot resolve and writes that constraint out in full instead, so
     /// deselecting a category can make a prompt longer but never leaves it with
     /// an identifier nothing defines.
-    /// Rules per category, for the book that will actually be installed.
-    ///
-    /// Measured on `vm.activePromptRulebook`, not on `PromptStdlib.all`. Anyone
-    /// who added or rewrote a rule in the editor was reading a cost for a file
-    /// they do not have — Settings said "52 rules", the Prompt page's own readout
-    /// said something else, and `syncRules` wrote a third thing. Recomputed with
-    /// the cost rather than cached for the process, because the answer is now
-    /// per-user and can change while the app is running.
-    @State private var ruleCounts: [RuleCategory: Int] = [:]
-
-    private func refreshRulebookCost() {
-        // Read the book ONCE. `activePromptRulebook` and
-        // `activePromptRulebookIgnoringCategories` each decode the whole 52-rule
-        // book out of `UserDefaults` when the Prompt tab has never been opened,
-        // so calling both meant two full `JSONDecoder` passes per refresh — and
-        // this runs on appear and on three separate `onChange` handlers.
-        let book = vm.activePromptRulebookIgnoringCategories
-        let selected = book.filtered(to: settings.promptRuleCategories)
-        // Rendered for the selected agent too: Claude's fuller phrasing and
-        // Codex's short declaratives are different files with different costs,
-        // and this is the number that says how much every session pays.
-        let file = PromptRenderer.renderRulebook(
-            selected, language: settings.promptOutputLanguage,
-            backend: settings.promptLayout.backend
-        ).content
-        rulebookCost = "Loads \(selected.rules.count) rules · "
-            + "\(file.components(separatedBy: "\n").count) lines · "
-            + "≈\(TokenEstimator.estimate(file)) tokens per session"
-        // The unfiltered book, so each row shows how many rules that category
-        // would add rather than how many are switched on right now.
-        ruleCounts = Dictionary(
-            uniqueKeysWithValues: RuleCategory.allCases.map { ($0, book.rules(in: $0).count) }
-        )
-    }
-
     @ViewBuilder private var ruleCategoryPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(RuleCategory.allCases) { category in
@@ -150,26 +145,18 @@ struct SettingsView: View {
                     HStack {
                         Text(category.displayName).font(.caption)
                         Spacer()
-                        Text("\(count) rules").font(.caption2).foregroundStyle(.secondary)
+                        Text("\(count) 條 rules").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
             }
 
-            // Computed on change, not on every body pass.
-            //
-            // This renders the whole 52-rule markdown file, splits it and
-            // estimates its tokens — about 1 ms — and it sat directly in the
-            // body. The Settings window observes the view model, so while a
-            // meeting ran it was rebuilt at the caption and level-meter rate and
-            // paid that millisecond every time. That is most of why opening
-            // Settings felt heavy.
+            // Computed on change, not on every body pass: it renders the whole
+            // 52-rule markdown file, which takes about 1 ms, and this body is rebuilt
+            // at the caption rate while a meeting runs.
             Text(rulebookCost)
                 .font(.caption2).foregroundStyle(.secondary)
-            Text("This file loads at the start of every Claude Code session, so a category "
-                + "the project never uses is a standing cost on every conversation in it. "
-                + "Unticking one only means those constraints are written out in full "
-                + "instead of as symbols — nothing stops working.")
-                .font(.caption2).foregroundStyle(.secondary)
+            note("每次 Claude Code session 都會載入這個檔。取消的分類改以完整句子寫出，功能不變。",
+                 "Every Claude Code session loads this file. Unticked rules are written out in full instead.")
         }
     }
 
@@ -183,7 +170,7 @@ struct SettingsView: View {
     @ViewBuilder private var evalRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("品質評量 Quality eval").font(.caption).foregroundStyle(.secondary)
+                Text("品質評量 Quality test").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let progress = vm.promptEval.progress {
                     Text("\(progress.done)/\(progress.total) · \(progress.currentCase)")
@@ -194,12 +181,8 @@ struct SettingsView: View {
                         .font(.caption)
                 }
             }
-            Text("Runs \(PromptEvalCases.all.count) English, Chinese and code-switched "
-                + "requests through the real model and scores identifier survival, whether "
-                + "any prohibition was inverted, and whether the intent was captured. "
-                + "Occupies the model for several minutes; meetings and summaries are "
-                + "blocked while it runs.")
-                .font(.caption2).foregroundStyle(.secondary)
+            note("用真實模型測試 \(PromptEvalCases.all.count) 題，需要幾分鐘，期間不能產生摘要；開始會議會中止測試。",
+                 "Runs \(PromptEvalCases.all.count) requests through the real model. Takes minutes and blocks summaries; starting a meeting stops it.")
 
             if !vm.promptEval.tokenAccuracy.isEmpty {
                 Text(vm.promptEval.tokenAccuracy)
@@ -229,21 +212,12 @@ struct SettingsView: View {
         }
     }
 
-    /// Says what compression does, now that it does one thing.
-    private var compressionHint: String {
-        "Fixed at Balanced. Removes courtesy, filler, articles and auxiliaries, and contracts "
-            + "what it can — measured at −21% on English, still readable. Constraints and file "
-            + "paths are never touched. Chinese sits at about −5%: Apple's NaturalLanguage gives "
-            + "no part of speech or lemma for it, so only the courtesy layer applies. Speaking "
-            + "Chinese costs nothing — with English output the pruning runs on the prompt."
-    }
-
     /// Says which recognizer dictation will actually use, and what that costs.
     ///
     /// The resolved engine, not the setting: `automatic` means two different
     /// things on two different systems, and the one thing a user needs from this
     /// row is which one they are getting.
-    private var engineHintForDictation: String {
+    private var engineHintForDictation: some View {
         guard builtInEngineAvailable else {
             // Two different reasons, two different fixes. Saying "needs macOS 26"
             // on a macOS 26 machine — which happens whenever no dictation
@@ -251,65 +225,48 @@ struct SettingsView: View {
             // sent the user looking for an OS upgrade they already have.
             let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
             guard major >= 26 else {
-                return "The built-in recognizer needs macOS 26; this Mac is on "
-                    + "macOS \(major), so dictation uses Nemotron."
+                return note("內建辨識器需要 macOS 26，目前使用 Nemotron。",
+                            "The built-in recognizer needs macOS 26, so dictation uses Nemotron.")
             }
-            return "The built-in recognizer reports no available languages on this Mac. "
-                + "Add a dictation language in System Settings → Keyboard → Dictation, "
-                + "then reopen this window. Dictation uses Nemotron until then."
+            return note("內建辨識器沒有可用語言，目前使用 Nemotron。到 系統設定 → 鍵盤 → 聽寫 新增語言，再重開此視窗。",
+                        "The built-in recognizer has no language, so dictation uses Nemotron. Add one in System Settings > Keyboard > Dictation, then reopen this window.")
         }
-        let resolved = DictationEngineFactory.resolved(settings)
-        let base = resolved == .appleSpeech
-            ? "Using the built-in macOS recognizer: punctuation arrives already applied, "
-                + "and its language assets are managed by the system rather than downloaded here."
-            : "Using the bundled Nemotron model (~600 MB per language and latency tier)."
-        // The one thing that is genuinely lost, said plainly. Captions keep
-        // Nemotron either way, so this is about dictation only.
-        return base + " Captions always use Nemotron — speaker diarization runs "
-            + "inside that pipeline and the built-in recognizer has no equivalent. "
-            + "Either way the transcript goes through the same Qwen tidy pass."
+        return DictationEngineFactory.resolved(settings) == .appleSpeech
+            ? note("目前使用 macOS 內建辨識器。字幕固定使用 Nemotron。",
+                   "Uses the built-in macOS recognizer. Captions always use Nemotron.")
+            : note("目前使用 Nemotron，與字幕相同的辨識引擎。",
+                   "Uses Nemotron, the recognizer the captions use.")
     }
 
     /// Explains what the chosen dictation language actually costs.
     ///
-    /// Engine-aware, because the two answers have nothing in common: on a macOS
-    /// 26 Mac dictation runs on the built-in recognizer and not one byte of
-    /// Nemotron is fetched for it.
-    ///
-    /// For Nemotron: variants are keyed by language, and `auto` selects the
-    /// multilingual ship, so the cost depends on whether dictation and captions
-    /// land in the same ship rather than on which one you picked.
-    private var dictationLanguageHint: String {
+    /// Engine-aware, because the two answers have nothing in common. For Nemotron, the
+    /// cost depends on whether dictation and captions land in the same model file.
+    private var dictationLanguageHint: some View {
         guard DictationEngineFactory.resolved(settings) == .nemotron else {
-            return "The built-in recognizer ships with macOS. Its "
-                + "per-language assets are the system's, fetched once on first use and shared "
-                + "with system dictation; a language already set up in System Settings → "
-                + "Keyboard → Dictation costs nothing. The Prompt page marks the ones still "
-                + "missing with ⬇. It recognizes one language per session and has no mixed "
-                + "mode, so the Prompt page does not offer 混說 for it — pick Nemotron if you "
-                + "code-switch."
+            return note("語言檔由 macOS 下載一次，尚未下載的在 Prompt 分頁標 ⬇。一次只辨識一種語言，中英混說請用 Nemotron。",
+                        "macOS downloads each language once (⬇ = missing). For mixed speech, pick Nemotron.")
         }
         let dictation = PromptDictation.language(for: settings)
         let captionShip = NemotronStreamingService.shipDirectory(for: settings.firstLanguage)
         let dictationShip = NemotronStreamingService.shipDirectory(for: dictation)
         if captionShip == dictationShip, settings.asrTier == PromptDictation.tier {
-            return "Shares the captions model and latency tier. No extra download."
+            return note("與字幕共用同一個模型，不需另外下載。",
+                        "Shares the model file with the captions, no extra download.")
         }
-        return "Dictation uses the \(dictationShip) \(PromptDictation.tier) variant. If it is "
-            + "missing, the one-time download is about 600 MB. Switching variants reloads Core ML "
-            + "weights even when the files are cached."
+        return note("口述使用另一個模型（\(dictationShip)，\(PromptDictation.tier)），第一次使用時下載約 650 MB。",
+                    "Dictation uses another model file (\(dictationShip), \(PromptDictation.tier)), about 650 MB on first use.")
     }
 
-    /// Explains the segmentation trade-off of the selected scenario. The mic is
-    /// always live speech, so it always uses the meeting timing.
-    private var scenarioHint: String {
+    /// Without numbers, which would drift from `SegmentationTuning`.
+    private var scenarioHint: some View {
         switch settings.scenario {
         case .video:
-            return "Edited content (videos, courses): sentences split after a 0.3 s pause "
-                + "for snappier captions. Applies on the next Start; the mic always uses meeting timing."
+            return note("剪輯過的影片停頓短，較快收尾。下次開始時生效，麥克風固定用會議節奏。",
+                        "Edited speech: short pauses close a sentence. From the next Start; the mic always uses Meeting.")
         case .meeting:
-            return "Live speakers: tolerates 0.8 s thinking pauses so sentences aren't cut in half. "
-                + "Applies on the next Start; the mic always uses meeting timing."
+            return note("真人會邊想邊說，停頓久一點才收尾。下次開始時生效。",
+                        "Live speech: a sentence waits longer for the speaker to go on. From the next Start.")
         }
     }
 
@@ -365,11 +322,15 @@ struct SettingsView: View {
                 for: NSApplication.didBecomeActiveNotification
             )
         ) { _ in refreshRulebookCost() }
-        .confirmationDialog("解除安裝 FlowTranslate？", isPresented: $confirmUninstall, titleVisibility: .visible) {
+        .confirmationDialog("解除安裝 FlowTranslate？ Uninstall FlowTranslate?", isPresented: $confirmUninstall, titleVisibility: .visible) {
             Button("移除 App 與私有資料 Uninstall") { vm.uninstall() }
             Button("取消 Cancel", role: .cancel) {}
         } message: {
-            Text("Removes private Qwen models, transcripts, settings and this app's privacy entries, then moves the app to the Trash. Shared speech models are kept for reuse by other apps.")
+            Text("""
+            所有會議紀錄（逐字稿與摘要）會永久刪除，需要的請先匯出。Qwen 模型、設定與權限也會移除，App 移到垃圾桶；與其他 App 共用的語音模型會保留。
+
+            All stored meetings (transcripts and summaries) are deleted for good, so export what you need first. The Qwen model, settings and permissions go too, and the app moves to the Trash. Speech models, which other apps may share, are kept.
+            """)
         }
     }
 
@@ -383,16 +344,15 @@ struct SettingsView: View {
         Form {
             Section("使用情境 Scenario") {
                 Picker(selection: $settings.scenario) {
-                    Text("🎬 Video").tag(CaptureScenario.video)
-                    Text("👥 Meeting").tag(CaptureScenario.meeting)
+                    Text("🎬 影片 Video").tag(CaptureScenario.video)
+                    Text("👥 會議 Meeting").tag(CaptureScenario.meeting)
                 } label: { Text("系統聲的內容 System audio is") }
                 .pickerStyle(.segmented)
-                Text(scenarioHint)
-                    .font(.caption).foregroundStyle(.secondary)
+                scenarioHint
             }
 
             Section("辨識 Recognition") {
-                Picker("第一字幕（Original）", selection: $settings.firstLanguage) {
+                Picker("第一字幕：原文 Original", selection: $settings.firstLanguage) {
                     Text("自動 Auto").tag("auto")
                     ForEach(SupportedASRLanguages.all) { locale in
                         Text("\(locale.displayName) (\(locale.code))").tag(locale.code)
@@ -400,29 +360,13 @@ struct SettingsView: View {
                 }
                 .disabled(vm.asrState != .idle)
                 if settings.firstLanguage == "auto" {
-                    // Auto isn't just "no language lock" — it loads a different,
-                    // larger build. Worth saying plainly, because picking the
-                    // language is the cheapest accuracy win available.
-                    Text("Auto-detect loads the full 13,087-token multilingual model. "
-                        + "Naming the language instead loads a vocabulary-pruned build "
-                        + "(2,828 tokens for English and other Latin-script languages) and "
-                        + "locks the decoder to it — far fewer confusable words. Use Auto "
-                        + "only when the audio really does switch languages.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("只有混用多種語言時才需要自動偵測；指定語言後，辨識不會中途跳到別的語言。",
+                         "Only for speech that mixes languages. A named language cannot be mistaken for another one midway.")
                 }
-                // Labelled by what actually differs between them.
-                //
-                // Not Lowest / Balanced / **Accurate**, which is not what the
-                // tiers are: FluidAudio measures 2.28% WER at
-                // 560 ms, 2.28% at 1120 ms and 2.46% at 2240 ms, and says
-                // outright that "WER is neutral across tiers (within n=100
-                // noise)". What changes is chunk latency and throughput
-                // (42.1× → 65.0× → 93.6× RTFx). Calling one of them "accurate"
-                // sold a caption-latency cost as a quality gain.
                 Picker("延遲層級 Latency", selection: $settings.asrTier) {
-                    Text("Fastest 560ms").tag("560ms")
-                    Text("Balanced 1120ms").tag("1120ms")
-                    Text("Smoothest 2240ms").tag("2240ms")
+                    Text("560 ms 建議 Best").tag("560ms")
+                    Text("1120 ms").tag("1120ms")
+                    Text("2240 ms").tag("2240ms")
                 }
                 .pickerStyle(.segmented)
                 .disabled(vm.asrState != .idle)
@@ -434,27 +378,19 @@ struct SettingsView: View {
                             language: settings.firstLanguage, tier: $0)
                     })
                 }
-                Text("How much audio the recognizer takes per step. FluidAudio measures "
-                    + "accuracy as neutral across all three (2.28% / 2.28% / 2.46% WER, "
-                    + "within benchmark noise) — what changes is how often the caption "
-                    + "updates and how much CPU it costs. 560ms updates while the speaker "
-                    + "is still talking; 2240ms is FluidAudio's default and is 2.2× the "
-                    + "throughput. Each tier is a separate ~600 MB model. "
-                    + "The selected downloaded model warms up while idle and applies on the next Start.")
-                    .font(.caption).foregroundStyle(.secondary)
+                note("560 ms 字幕最快。中文、日文若常認錯可試 2240 ms，字幕會較慢。",
+                     "560 ms shows words soonest. If Chinese or Japanese is often misheard, try 2240 ms, which is slower.")
                 if let tierStatus {
                     Text(tierStatus.text)
                         .font(.caption)
-                        .foregroundStyle(tierStatus.complete ? .secondary : Color.orange)
+                        .foregroundStyle(tierStatus.isProblem ? Color.orange : .secondary)
                 }
+                if vm.asrState != .idle { note("語言與延遲層級在會議結束後才能變更。", "Language and latency can be changed after the meeting.") }
                 Toggle(isOn: $settings.diarizationEnabled) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("講者辨識 Speaker diarization")
-                        Text("pyannote 3.1 + WeSpeaker label speakers per source (~60 MB download). "
-                            + "Runs an inference per finalized sentence, so it costs CPU throughout "
-                            + "a meeting. Speakers are named 「Claude Mango」 rather than 「Speaker 1」. "
-                            + "Applies on the next Start.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text("講者名稱 Speaker names")
+                        note("依聲音為每句標上主要講者，名稱是隨機的代號。模型約 14 MB，下次開始時生效。",
+                             "Labels each sentence with a made-up speaker name. 14 MB model, from the next Start.")
                     }
                 }
                 if settings.diarizationEnabled {
@@ -468,33 +404,19 @@ struct SettingsView: View {
                         Text("分辨靈敏度 Sensitivity")
                     }
                     .pickerStyle(.segmented)
-                    Text(settings.diarizationSensitivity.explanation)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Toggle(isOn: $settings.keepAcousticContext) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("跨句聲學上下文 Carry acoustic context (experimental)")
-                        Text("The encoder holds 3.36 s of audio history, which is normally cleared "
-                            + "at every sentence end — so each sentence starts cold. Keeping it may "
-                            + "sharpen the opening words, but it also skips the language-lock re-seed "
-                            + "and can make one sentence run on into the next. Compare both on your "
-                            + "own speech. Applies on the next Start.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    note(settings.diarizationSensitivity.explanation)
                 }
             }
 
             Section("麥克風與系統聲 Microphone + system audio") {
                 Toggle("播放系統聲時抑制麥克風 Suppress microphone during playback",
                        isOn: $settings.suppressMicDuringSystemAudio)
-                Text("Default off: both sources remain audible to recognition, including simultaneous speech with headphones. Enable only for speaker playback; local speech during playback will also be suppressed. This is not acoustic echo cancellation.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                note("用喇叭時開啟，同一句話不會出現兩次；播放期間你說的話也不會辨識。用耳機請關閉。",
+                     "For loudspeakers: nothing appears twice, but your own words are skipped meanwhile. Off with headphones.")
             }
 
             Section("翻譯 Translation") {
-                Toggle("第二字幕（Translation）", isOn: $settings.secondCaptionEnabled)
+                Toggle("第二字幕：翻譯 Translation", isOn: $settings.secondCaptionEnabled)
                 Picker("翻譯目標 Target", selection: $settings.secondLanguage) {
                     ForEach(SecondCaptionLanguage.allCases) { lang in
                         Text(lang.displayName).tag(lang)
@@ -507,44 +429,40 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(!settings.secondCaptionEnabled || settings.firstLanguage == "auto")
-                Text(engineHint)
-                    .font(.caption).foregroundStyle(.secondary)
+                engineHint
             }
 
             Section("逐字稿 Transcript") {
                 Toggle(isOn: $settings.transcriptCorrectionEnabled) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("AI 校正逐字稿 AI transcript correction")
-                        Text("Qwen fixes homophones, names and punctuation in the recorded "
-                            + "transcript. Live captions are never delayed or rewritten. "
-                            + "Keeps the model resident (~2.3 GB) for the whole meeting.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        note("用 Qwen 修正逐字稿的同音字、人名與標點，浮動字幕不變。會議中多占約 2.3 GB 記憶體。",
+                             "Qwen repairs the transcript, not the floating captions. Uses about 2.3 GB more memory.")
                     }
                 }
             }
 
+            Section("浮動字幕 Overlay") {
+                note("快捷鍵 Shortcuts：⌃⌥C 顯示 Show · ⌃⌥P 釘選 Pin · ⌃⌥= / ⌃⌥− 字級 Font size")
 
-            Section("懸浮字幕 Overlay") {
                 Picker(selection: $settings.primaryLineOnTop) {
-                    Text("Original").tag(PrimaryLine.original)
-                    Text("Translation").tag(PrimaryLine.translation)
+                    Text("原文 Original").tag(PrimaryLine.original)
+                    Text("翻譯 Translation").tag(PrimaryLine.translation)
                 } label: { Text("哪個語言在上面 Primary line") }
                 .pickerStyle(.segmented)
 
                 Picker(selection: visibleLines) {
                     Text("1").tag(1); Text("2").tag(2); Text("3").tag(3)
-                } label: { Text("同時顯示句數 Visible lines") }
+                } label: { Text("同時顯示句數 Visible captions") }
                 .pickerStyle(.segmented)
 
-                Text("How many caption units the band keeps. Its height follows the text "
-                    + "automatically — the box is as tall as what it is showing, pinned by "
-                    + "its bottom edge, so the newest line never moves.")
-                    .font(.caption).foregroundStyle(.secondary)
+                note("包含正在說的那一句。高度隨文字調整，下緣固定。",
+                     "Includes the sentence being spoken. The height follows the text, the lower edge stays.")
 
                 Picker(selection: $settings.interimStyle) {
-                    Text("Caret + underline").tag(InterimStyle.markedWithCaret)
-                    Text("Hidden").tag(InterimStyle.hidden)
-                } label: { Text("辨識中的文字 Interim text") }
+                    Text("顯示 Show").tag(InterimStyle.markedWithCaret)
+                    Text("隱藏 Hide").tag(InterimStyle.hidden)
+                } label: { Text("正在說的句子 Unfinished sentence") }
                 .pickerStyle(.segmented)
 
                 HStack {
@@ -564,16 +482,15 @@ struct SettingsView: View {
                 Toggle(isOn: $settings.clickThrough) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("點擊穿透 Click-through")
-                        Text("Live captions pass clicks to other apps. Pin long captions to scroll them.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        note("點擊會落在字幕後面的 App。字幕太長時，釘選後可捲動。",
+                             "Clicks reach the app behind. Pin captions that are too long, then scroll them.")
                     }
                 }
 
                 Toggle(isOn: $settings.autoCloseOverlayOnStop) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("停止後自動關閉 Auto-close on stop")
-                        Text("Hides the floating captions when you stop a meeting")
-                            .font(.caption).foregroundStyle(.secondary)
+                        note("按「結束」後隱藏浮動字幕。", "Hides the floating captions after Stop.")
                     }
                 }
             }
@@ -582,8 +499,7 @@ struct SettingsView: View {
                 Toggle(isOn: $settings.autoGainEnabled) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("自動增益 Auto-gain")
-                        Text("Automatically boosts quiet speakers toward a target level")
-                            .font(.caption).foregroundStyle(.secondary)
+                        note("自動放大太小的聲音。", "Raises quiet voices by itself.")
                     }
                 }
                 HStack {
@@ -596,15 +512,14 @@ struct SettingsView: View {
                     Slider(value: $settings.micInputGainDb, in: 0...CaptionSettings.maxInputGainDb, step: 1)
                     Text("+\(Int(settings.micInputGainDb)) dB").monospacedDigit().foregroundStyle(.secondary)
                 }
-                Text("Raise a quiet meeting participant so they clear the voice-detection "
-                    + "threshold. A soft limiter prevents clipping/distortion.")
-                    .font(.caption).foregroundStyle(.secondary)
+                note("有人聲音太小而漏字時調高。限幅器會防止破音。",
+                     "Raise it when a quiet voice is missed. A limiter prevents clipping.")
             }
 
             Section {
                 Label {
-                    Text("Runs entirely on-device. Audio and text never leave your Mac — only the first-time model download needs the internet.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("聲音與文字都留在這台 Mac，只有下載模型與語言包時需要網路。",
+                         "Audio and text stay on this Mac. Only model and language downloads use the internet.")
                 } icon: {
                     Image(systemName: "lock.fill").foregroundStyle(CaptionTheme.Palette.privacy)
                 }
@@ -618,32 +533,25 @@ struct SettingsView: View {
                         settings.resetCaptionSettings()
                     }
                     .disabled(vm.asrState != .idle)
-                    Text("Restores the caption, translation, overlay and audio settings to their "
-                        + "defaults. Prompt Composer settings are untouched.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("字幕、翻譯、浮動字幕與音訊設定恢復預設，Prompt 設定不變。",
+                         "Captions, translation, overlay and audio go back to their defaults. Prompt settings stay.")
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
                     Button("解除安裝 Uninstall") { confirmUninstall = true }
-                    Text("Removes private Qwen models, transcripts and settings, and moves the app "
-                        + "to the Trash. Shared speech models are kept.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("刪除所有會議紀錄、Qwen 模型與設定，App 移到垃圾桶。",
+                         "Deletes all stored meetings, the Qwen model and the settings, and moves the app to the Trash.")
                 }
 
-
                 VStack(alignment: .leading, spacing: 3) {
-                    // No `dismiss()`. Closing the window was hiding the only
-                    // report the reset produces — `tccutil` names which services
-                    // it cleared and why any of them failed, and that landed in a
-                    // status line behind a sheet that had just shut.
+                    // No `dismiss()`: the report below names which services
+                    // `tccutil` cleared and why any of them failed.
                     Button("重設權限 Reset permissions") {
                         Task { captionPermissionsReset = await vm.resetPrivacyPermissions() }
                     }
                     .disabled(vm.isResettingPermissions)
-                    Text("Clears this app's Microphone, Screen Recording and Accessibility "
-                        + "privacy entries. Relaunch and grant them again. Use after replacing "
-                        + "the app when the toggles look ON but capture fails.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("更新 App 後，權限看似開啟卻不能用時使用。重設後重新啟動，再授權一次。",
+                         "When a permission looks on but does not work after an update. Then relaunch and allow it again.")
                     if let report = captionPermissionsReset {
                         Text(report.summary)
                             .font(.caption)
@@ -664,71 +572,46 @@ struct SettingsView: View {
     private var promptPane: some View {
         Form {
             Section("關於 About") {
-                Text("Compiles a spoken or typed request into a prompt for Claude Code or "
-                    + "Codex. Shares the ASR and Qwen models with captions and never runs "
-                    + "alongside a meeting, so it adds no resident memory.")
-                    .font(.caption).foregroundStyle(.secondary)
+                note("把口述或打字的需求編譯成給 Claude Code 或 Codex 的提示詞。與字幕共用模型，會議中不能使用。",
+                     "Turns a request into a prompt for Claude Code or Codex. Not available during a meeting.")
                 // Target agent, output language, dictation language, symbol mode
                 // and the hotkey toggle all live on the Prompt page: each is a
                 // per-request decision made while looking at the result. Only the
                 // explanation stays here.
-                Text(dictationLanguageHint)
-                    .font(.caption).foregroundStyle(.secondary)
-
+                dictationLanguageHint
             }
 
             Section("辨識引擎 Recognizer") {
                 // The built-in recognizer is macOS 26+, and only once the system
                 // has a dictation language set up. When it is not there, the
-                // *row* says so and the picker stays usable — disabling the whole
-                // control also took away the choice between Automatic and
-                // Nemotron, and left a stored "Built-in" selected and unchangeable
-                // while Nemotron was quietly doing the work. `resolved` already
-                // falls back for every choice, so the only thing missing was
-                // saying which row is inert.
+                // *row* says so and the picker stays usable, because Automatic and
+                // Nemotron still work. `resolved` falls back for every choice.
                 Picker("口述引擎 Dictation engine", selection: $settings.promptDictationEngine) {
                     ForEach(DictationEngineChoice.allCases) { choice in
                         Text(choice == .appleSpeech && !builtInEngineAvailable
-                             ? "\(choice.displayName)（此 Mac 不可用）"
+                             ? "\(choice.displayName)（此 Mac 不可用 Unavailable）"
                              : choice.displayName)
                             .tag(choice)
                     }
                 }
-                Text(engineHintForDictation)
-                    .font(.caption).foregroundStyle(.secondary)
+                engineHintForDictation
             }
 
             // The agent and language pickers live on the Prompt page itself:
             // both are per-request choices made while looking at the result, not
-            // preferences set once and forgotten. Duplicating them here meant two
-            // controls for one value, and a trip to Settings to change something
-            // the page could show.
+            // preferences set once and forgotten. The sync destination follows the
+            // agent, because neither ecosystem reads the other's file.
             Section("輸出格式 Output format") {
-                // The sync destination follows the target agent chosen on the
-                // Prompt page: Claude Code reads `.claude/rules/`, Codex and
-                // friends read AGENTS.md, and neither reads the other's. A
-                // separate switch here meant one question with two answers.
-                // Compression is no longer a setting. It was a three-way picker —
-                // 保守 / 平衡 / 激進 — whose outer two options nobody could choose
-                // between on any stated grounds: 保守 measured −4% against 平衡's
-                // −21% and bought nothing, and 激進 reached −23% by adding
-                // lemmatization, two points for prose a human can no longer
-                // comfortably review. See `CompressionProfile.balanced`.
-                Text(compressionHint)
-                    .font(.caption).foregroundStyle(.secondary)
+                // Why there is no picker for it: see `CompressionProfile.balanced`.
+                note("自動精簡用詞，英文約少 20%，中文約少 8%。約束與檔案路徑不變。",
+                     "About 20% shorter in English, 8% in Chinese. Constraints and file paths stay as they are.")
 
-                // The target agent lives on the Prompt page. Two controls bound
-                // to one value is one control too many, and this is the one you
-                // change while looking at the output.
                 Picker(selection: $settings.promptQuickInsertMode) {
                     ForEach(PromptQuickInsertMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 } label: { Text("⌃⌥Space 插入內容 Hotkey inserts") }
-                Text(settings.promptQuickInsertMode.explanation)
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("Also switchable from the dictation panel itself.")
-                    .font(.caption).foregroundStyle(.secondary)
+                note(settings.promptQuickInsertMode.explanation)
             }
 
             // The project folder and "sync rules" both live on the Prompt page:
@@ -742,26 +625,27 @@ struct SettingsView: View {
                 evalRow
             }
 
-            // **Titled and ordered like the captions page's own.** The two panes
-            // ended up with one "維護 Maintenance" and one "重設 Reset" holding
-            // the same kinds of control in a different order, so a user crossing
-            // between them had to re-find every button. Both are now 維護, both
-            // run settings-resets first and the privacy reset last, and the
-            // permission reset is the last thing on both pages — it is the one
-            // that needs a relaunch, and the furthest from anything routine.
+            // Titled and ordered like the captions page's own: settings resets
+            // first, and last the permission reset, which needs a relaunch and is
+            // the furthest from anything routine.
             Section("維護 Maintenance") {
                 VStack(alignment: .leading, spacing: 3) {
                     Button("重設 Reset prompt settings") {
                         settings.resetPromptSettings()
                     }
-                    Text("Restores the target agent, languages, symbol mode, project folder and "
-                        + "rule categories to their defaults. Caption settings and your edited "
-                        + "rulebook are untouched.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("重設規則本 Reset rulebook") { RulebookStore.reset() }
-                    Text("Discards your edits and restores the 52 bundled rules. Takes effect the "
-                        + "next time the Prompt tab is opened.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("Prompt 的語言、格式、專案與規則分類恢復預設。字幕設定與你改過的規則本不變。",
+                         "Prompt settings go back to their defaults. Caption settings and your edited rulebook stay.")
+                    Button("重設規則本 Reset rulebook") { confirmRulebookReset = true }
+                        .confirmationDialog("重設規則本？ Reset rulebook?", isPresented: $confirmRulebookReset, titleVisibility: .visible) {
+                            Button("重設 Reset", role: .destructive) {
+                                vm.resetRulebook()
+                                refreshRulebookCost()
+                            }
+                            Button("取消 Cancel", role: .cancel) {}
+                        } message: {
+                            Text("你改過或新增的規則會全部刪除，無法復原。Your edited and added rules are deleted. This cannot be undone.")
+                        }
+                    note("刪除你的修改，恢復內建規則。", "Deletes your edits and restores the built-in rules.")
 
                     // Last on the page, matching the captions pane. It is a
                     // repair tool, not part of setting the feature up, and a
@@ -782,16 +666,11 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(vm.isResettingPermissions)
-                    Text("Clears this app's Microphone and Accessibility entries. Relaunch "
-                        + "and grant them again. Screen Recording is left alone — dictation "
-                        + "does not use it.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    note("重設麥克風與輔助使用。重新啟動後再授權一次。",
+                         "Resets Microphone and Accessibility. Relaunch and allow them again.")
                     if let report = promptPermissionsReset {
                         // The report's own words, including `tccutil`'s reason for
-                        // any service that failed. "重設失敗" alone named neither
-                        // which service nor why, and its advice — run the same
-                        // command by hand — fails identically when the cause is
-                        // that LaunchServices cannot resolve this bundle ID.
+                        // any service that failed.
                         Text(report.summary)
                             .font(.caption)
                             .textSelection(.enabled)

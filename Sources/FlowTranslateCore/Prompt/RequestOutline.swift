@@ -63,7 +63,7 @@ public struct RequestOutline: Sendable, Equatable {
                 pieces.append(cursor < repaired.count ? repaired[cursor] : original)
                 cursor += 1
             }
-            output.append(pieces.joined(separator: " "))
+            output.append(pieces.reduce("", SentenceSplitter.join))
         }
         // Trailing blank lines are an artifact of where the caret happened to be,
         // not content worth preserving.

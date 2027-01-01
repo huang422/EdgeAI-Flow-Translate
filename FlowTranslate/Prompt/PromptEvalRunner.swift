@@ -41,7 +41,7 @@ final class PromptEvalRunner: ObservableObject {
     private let didFinishWork: @MainActor () -> Void
     /// Loads the shared model through the owner, inheriting its failure budget,
     /// its single load task and its wait on the at-Start prefetch.
-    private let prepareModel: (@MainActor () async -> String?)?
+    private let prepareModel: @MainActor () async -> String?
     private var work: Task<Void, Never>?
 
     init(
@@ -50,7 +50,7 @@ final class PromptEvalRunner: ObservableObject {
         settings: @escaping @MainActor () -> CaptionSettings,
         rulebook: @escaping @MainActor () -> PromptRulebook,
         didFinishWork: @escaping @MainActor () -> Void = {},
-        prepareModel: (@MainActor () async -> String?)? = nil
+        prepareModel: @escaping @MainActor () async -> String?
     ) {
         self.prepareModel = prepareModel
         self.compiler = QwenPromptCompiler(host: qwenHost)
@@ -63,8 +63,8 @@ final class PromptEvalRunner: ObservableObject {
 
     /// Score every case, or a named subset.
     ///
-    /// Each case is one full compile, so the whole corpus is 22 generations —
-    /// minutes, not seconds, on an M1 Pro. Progress is reported per case and the
+    /// Each case is one full compile, so the whole corpus takes minutes, not
+    /// seconds, on an M1 Pro. Progress is reported per case and the
     /// run is cancellable, because a diagnostic that cannot be stopped is one
     /// nobody runs twice.
     func run(cases: [PromptEvalCase] = PromptEvalCases.all) {
@@ -115,24 +115,14 @@ final class PromptEvalRunner: ObservableObject {
                 language: evalCase.language,
                 rulebook: rulebook,
                 symbolMode: settings.promptSymbolMode,
-                // Settings is reachable without ever opening the Prompt tab, so
-                // this can be the first thing that needs the model. Without the
-                // callback the run would sit on "0/22" through a 2.3 GB
-                // download, indistinguishable from a hang.
-                onDownload: { [weak self] fraction in
-                    Task { @MainActor in
-                        self?.statusMessage = "下載模型 Downloading model \(Int(fraction * 100))%"
-                    }
-                },
                 prepareModel: prepareModel
             )
-            if !statusMessage.hasPrefix("模型無法使用") { statusMessage = "" }
             if Task.isCancelled { break }
 
             // A case the model never got to is not a case the model failed.
             // Recording it as a zero would blame Qwen for a missing download.
             if case let .modelUnavailable(reason) = outcome.outcome {
-                statusMessage = "模型無法使用，已中止 Model unavailable: \(reason)"
+                statusMessage = "已中止 Stopped: \(reason)"
                 break
             }
 
@@ -176,14 +166,14 @@ final class PromptEvalRunner: ObservableObject {
         if measured > 0 {
             let drift = Double(estimated - measured) / Double(measured) * 100
             tokenAccuracy = String(
-                format: "字元估算 %d vs Qwen 實際分詞 %d — 估算偏差 %+.1f%%",
+                format: "估算 Estimated %d tokens · Qwen 實際 actual %d · 偏差 off by %+.1f%%",
                 estimated, measured, drift
             ) + "\n" + (await calibrationProbe() ?? "")
         }
         if !results.isEmpty {
             report = PromptEvalReport(results: results)
             if results.count < cases.count, statusMessage.isEmpty {
-                statusMessage = "已取消，僅計入 \(results.count)/\(cases.count) 題 Cancelled"
+                statusMessage = "已取消，只計入 \(results.count)/\(cases.count) 題 Cancelled, only these cases count"
             }
         }
         didFinishWork()
@@ -227,7 +217,7 @@ final class PromptEvalRunner: ObservableObject {
             // leading space is folded into the token that follows.
             let ownCharacters = text.count { !$0.isWhitespace }
             let measuredRatio = Double(ownCharacters) / Double(real)
-            parts.append(String(format: "%@ %.2f (現用 %.2f)", name, measuredRatio, assumed))
+            parts.append(String(format: "%@ %.2f (%.2f)", name, measuredRatio, assumed))
         }
         // A pure-class probe reads *above* its constant on purpose. The constants
         // are a least-squares fit over whole prompts, where each class is
@@ -235,8 +225,8 @@ final class PromptEvalRunner: ObservableObject {
         // tokenizes more efficiently than the same prose inside a prompt. The
         // line above — total estimate against total measurement — is the number
         // to judge the calibration by; these four say which class moved.
-        return "每類實測字元/token（單一類別上限，常數是混合文本擬合值）— "
-            + parts.joined(separator: "，")
+        return "每 token 字元數，實測（現用） Characters per token, measured (in use): "
+            + parts.joined(separator: ", ")
     }
 
     /// The scorecard plus the conditions it was measured under.

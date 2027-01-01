@@ -23,7 +23,7 @@
     <key>NSHumanReadableCopyright</key>
     <string>Flow Translate — local bilingual captions.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Flow Translate 需要存取麥克風，以辨識你的語音並產生即時字幕。</string>
+    <string>聽取你的聲音，用於即時字幕與口述。 Hears your voice, for live captions and dictation.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

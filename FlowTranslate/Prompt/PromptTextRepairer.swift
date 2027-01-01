@@ -10,11 +10,8 @@ import FlowTranslateCore
 /// invents them; a typo is a different error class and needs a different
 /// instruction.
 ///
-/// Typing was previously skipped altogether: `tidyTranscript` guarded on
-/// `origin.needsSpokenCleanup`, which is false for `.typed`, so the "整理"
-/// button ran and did nothing. Filler removal genuinely is voice-only — a typed
-/// "嗯" is deliberate — but typo repair and punctuation are not, and there was
-/// never a reason to withhold them.
+/// Filler removal is voice-only — a typed "嗯" is deliberate — but typo repair and
+/// punctuation are not, so typed text comes through here too.
 ///
 /// Holds no model: it borrows the shared `QwenModelHost`, like every other
 /// generation path in the app.
@@ -85,11 +82,11 @@ final class PromptTextRepairer {
         origin: PromptInputOrigin,
         mergesSelfCorrections: Bool,
         onProgress: (@Sendable (Int) -> Void)? = nil,
-        prepareModel: (@MainActor () async -> String?)? = nil
+        prepareModel: @MainActor () async -> String?
     ) async -> PassageOutcome {
         let trimmed = passage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .unchanged }
-        if let prepareModel, await prepareModel() != nil { return .modelSilent }
+        if await prepareModel() != nil { return .modelSilent }
 
         let system = TranscriptRepairPrompt.system(
             origin: origin, mergesSelfCorrections: mergesSelfCorrections
@@ -116,7 +113,6 @@ final class PromptTextRepairer {
             system: system, user: TranscriptRepairPrompt.user(trimmed), maxTokens: cap,
             temperature: 0.1, topP: 0.9, repetitionPenalty: 1.05,
             repetitionContextSize: Self.passageRepetitionWindow,
-            shouldStop: { Task.isCancelled },
             onProgress: { count in
                 produced.record(count)
                 onProgress?(count)
@@ -135,10 +131,8 @@ final class PromptTextRepairer {
 
     /// Repair one sentence.
     ///
-    /// The fallback path, kept because it is the proven one: when a passage
-    /// repair is rejected, this still produces a result, one gated sentence at a
-    /// time. Also the only path for text short enough that `PromptRepairGate`
-    /// judges a whole passage not worth a generation.
+    /// The fallback path: when a passage repair is rejected, this still produces a
+    /// result, one gated sentence at a time.
     ///
     /// `context` carries the neighbouring sentences so a name spelled once stays
     /// spelled that way throughout.
@@ -146,14 +140,14 @@ final class PromptTextRepairer {
         _ text: String,
         origin: PromptInputOrigin,
         context: [String] = [],
-        prepareModel: (@MainActor () async -> String?)? = nil
+        prepareModel: @MainActor () async -> String?
     ) async -> Outcome {
         guard PromptRepairGate.shouldAttempt(text) else { return .skipped }
         // Load through the owner, like every other generation. Calling
         // `host.generate` straight through started a silent 2.3 GB download with
         // the UI showing "整理逐字稿 0/7", outside the failure budget and racing
         // the meeting's prefetch into the same directory.
-        if let prepareModel, await prepareModel() != nil { return .modelSilent }
+        if await prepareModel() != nil { return .modelSilent }
 
         let first = await attempt(text, origin: origin, context: context, reinforceTraditional: false)
         // One retry, and only for the script failure.

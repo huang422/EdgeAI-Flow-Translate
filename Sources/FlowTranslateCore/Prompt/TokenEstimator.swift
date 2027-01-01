@@ -99,17 +99,10 @@ public enum TokenEstimator {
         return max(1, Int(total.rounded()))
     }
 
-    /// Approximate token count for a list rendered one item per line.
-    public static func estimate(_ lines: [String]) -> Int {
-        estimate(lines.joined(separator: "\n"))
-    }
-
     // MARK: - Script detection
 
-    /// Whether CJK characters make up at least half of the non-space text.
-    ///
-    /// Used to pick a language for the compiled prompt and to decide whether the
-    /// spoken-noise cleaner should apply its Chinese or English filler list.
+    /// Whether CJK characters make up at least half of the non-space text. Such text
+    /// has no word spaces, so length limits and word-level rules need another unit.
     public static func isCJKDominant(_ text: String) -> Bool {
         let significant = text.filter { !$0.isWhitespace }
         guard !significant.isEmpty else { return false }
@@ -157,6 +150,11 @@ public enum TokenEstimator {
             return false
         }
     }
+
+    /// Han, kana and their punctuation. Hangul puts spaces between words, like Latin.
+    static func isWrittenWithoutSpaces(_ character: Character) -> Bool {
+        isCJK(character) && !("\u{AC00}"..."\u{D7AF}").contains(character)
+    }
 }
 
 /// A before/after token measurement, for showing the user what compression
@@ -173,10 +171,6 @@ public struct TokenComparison: Sendable, Equatable {
         self.before = before
         self.after = after
         self.source = source
-    }
-
-    public init(before: String, after: String) {
-        self.init(before: TokenEstimator.estimate(before), after: TokenEstimator.estimate(after))
     }
 
     public var saved: Int { before - after }

@@ -1,16 +1,10 @@
 import Testing
 @testable import FlowTranslateCore
 
-/// The reported symptom is "speaker detection sometimes just has no result".
-///
-/// It is not random. The diarizer runs with `minSpeechDuration: 1.0`, so a
-/// segment below that returns no speaker at all — and the comment that sets it
-/// says this is fine "because the aligner's `previousLabel` fallback is for"
-/// exactly that. But that fallback lives *inside* one utterance. When pyannote
-/// produced no turn for the whole utterance, `dominantSpeaker` was handed an
-/// empty array, returned nil, and the sentence went out unlabelled. Short
-/// replies — "對", "OK", "沒問題" — are precisely the utterances that fall under
-/// the threshold, and they are a large share of a meeting.
+/// The diarizer runs with `minSpeechDuration: 1.0`, so a
+/// segment below that returns no speaker at all. Short replies — "對", "OK",
+/// "沒問題" — are precisely the utterances that fall under the threshold, and
+/// they are a large share of a meeting.
 @Suite("Speaker continuity across an unlabelled utterance")
 struct SpeakerContinuityTests {
 
@@ -22,7 +16,6 @@ struct SpeakerContinuityTests {
         #expect(continuity.label(nil, from: 4.2, to: 4.9) == "Speaker 1")
     }
 
-    /// The case that was losing its name.
     @Test("a short unlabelled reply inherits the current speaker")
     func shortReplyInherits() {
         var continuity = SpeakerContinuity()
@@ -63,16 +56,6 @@ struct SpeakerContinuityTests {
     func nothingToInheritAtTheStart() {
         var continuity = SpeakerContinuity()
         #expect(continuity.label(nil, from: 0, to: 0.5) == nil)
-    }
-
-    /// A new meeting must not inherit the last one's name — the speaker database
-    /// behind that label has been reset.
-    @Test("reset forgets the previous speaker")
-    func resetForgets() {
-        var continuity = SpeakerContinuity()
-        _ = continuity.label("Speaker 1", from: 0, to: 5)
-        continuity.reset()
-        #expect(continuity.label(nil, from: 5.1, to: 5.6) == nil)
     }
 
     /// A later diarized answer always overrides the inherited one — inheritance

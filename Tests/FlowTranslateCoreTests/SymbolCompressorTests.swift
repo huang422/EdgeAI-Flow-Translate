@@ -218,11 +218,9 @@ import Testing
 
 @Suite struct SymbolModeRegressionTests {
 
-    /// `.off` used to hand the raw IR straight to the renderer. Combined with a
-    /// system prompt that always advertised the symbol catalogue, a model that
-    /// obeyed it emitted a bare `NO_DEPS` that shipped with no legend and no
-    /// expansion — exactly the unresolvable prompt `effectiveMode` exists to
-    /// prevent.
+    /// The model can still emit a bare `NO_DEPS` in this mode. Shipped with no legend
+    /// and no expansion, it is exactly the unresolvable prompt `effectiveMode` exists
+    /// to prevent.
     @Test func offModeExpandsSymbolsRatherThanEmittingThemBare() {
         let ir = PromptIR(goal: "Ship it", constraints: ["NO_DEPS"], acceptance: ["TEST_PASS"])
         let content = PromptRenderer.render(

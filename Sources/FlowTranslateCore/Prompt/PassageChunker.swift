@@ -26,13 +26,9 @@ public enum PassageChunker {
     /// One chunk, with the whitespace that separated it from the next.
     ///
     /// The separator is carried rather than assumed, and that is the whole
-    /// reason this type exists instead of `[String]`. The first version rejoined
-    /// with `"\n"`, which is right for a boundary that *was* a line break and
-    /// wrong for one inside an over-long line — and the hotkey transcript is a
-    /// single line with no newlines in it at all (`QuickDictationController`
-    /// joins finalized segments with a space), so every long dictation would have
-    /// come back with newlines inserted at sentence boundaries the speaker never
-    /// made.
+    /// reason this type exists instead of `[String]`. Rejoining with `"\n"` is right
+    /// for a boundary that *was* a line break and wrong for one inside an over-long
+    /// line, and a hotkey transcript is one single line.
     public struct Chunk: Sendable, Equatable {
         public let text: String
         /// What followed this chunk in the original — `"\n"`, `" "`, or empty at

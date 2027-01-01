@@ -32,8 +32,8 @@ public enum TokenCountSource: String, Sendable, Equatable {
     /// Short label for the readout.
     public var displayNote: String {
         switch self {
-        case .modelTokenizer: return "本機模型實際分詞"
-        case .heuristic: return "估算值"
+        case .modelTokenizer: return "實際計算 Exact"
+        case .heuristic: return "估算值 Estimate"
         }
     }
 }

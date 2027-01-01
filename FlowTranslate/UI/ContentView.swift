@@ -9,6 +9,8 @@ struct ContentView: View {
     /// closing and reopening the window never spawns a second overlay / hotkey set.
     @ObservedObject var vm: CaptureViewModel
     @State private var showSettings = false
+    @State private var showHistory = false
+    @State private var isUserScrolling = false
     @State private var settingsSize = CGSize(width: 560, height: 660)
     @State private var controlsHeight: CGFloat = 200
     @State private var detailsHeight: CGFloat = 36
@@ -56,8 +58,8 @@ struct ContentView: View {
 
         var hint: String {
             switch self {
-            case .captions: return "會議與影片的即時雙語字幕"
-            case .prompt: return "把口述或打字的需求編譯成給編碼代理的提示詞"
+            case .captions: return "會議與影片的即時雙語字幕 Live captions for meetings and videos"
+            case .prompt: return "把口述或打字的需求編譯成給編碼代理的提示詞 Turns a request into a prompt for a coding agent"
             }
         }
     }
@@ -103,7 +105,7 @@ struct ContentView: View {
             case "summary":
                 tab = .captions
                 vm.summaryText = String(repeating: "會議摘要 Meeting summary — decisions and follow-up actions.\n", count: 20)
-            case "model-prompt": vm.showModelDownloadPrompt = true
+            case "model-prompt": vm.offerModelDownload()
             default:
                 tab = .captions
                 vm.summaryText = ""
@@ -122,9 +124,12 @@ struct ContentView: View {
                 presentationSize: settingsSize
             )
         }
+        .sheet(isPresented: $showHistory) {
+            if let history = vm.history { MeetingHistoryView(vm: vm, history: history) }
+        }
         .task {
             if AppEnvironment.isUIFixture {
-                vm.showModelDownloadPrompt = AppEnvironment.fixtureScenario == "model-prompt"
+                if AppEnvironment.fixtureScenario == "model-prompt" { vm.offerModelDownload() }
                 if AppEnvironment.fixtureScenario == "prompt-result" { vm.composer.prepareUIFixture() }
                 if AppEnvironment.fixtureScenario == "caption-replay" { vm.replayCaptionUIFixture() }
                 return
@@ -135,29 +140,18 @@ struct ContentView: View {
             // dictation on Nemotron and finding the built-in engine was available
             // costs nothing, while the reverse fails mid-session.
             await DictationEngineFactory.refreshAvailability()
-            // Recovery first: its prompt defers the model-download prompt
-            // (two simultaneous alerts on one view drop one of them).
-            vm.checkForRecoverableSession()
             vm.preflightModels()
-        }
-        .alert("恢復上次會議？ Recover last meeting?", isPresented: $vm.showRecoveryPrompt) {
-            Button("恢復 Recover") { vm.recoverIncompleteSession() }
-            Button("捨棄 Discard", role: .destructive) { vm.discardIncompleteSession() }
-        } message: {
-            Text("The last meeting did not end cleanly. \(vm.recoverableCount) transcript "
-                + "sentences are still recoverable — export them or generate a summary.")
+            await vm.reportInterruptedMeeting()
         }
         .alert("下載模型？ Download models?", isPresented: $vm.showModelDownloadPrompt) {
             Button("下載 Download") { Task { if !AppEnvironment.isUIFixture { await vm.downloadAllModels() } } }
             Button("稍後 Later", role: .cancel) {}
         } message: {
             Text("""
-            FlowTranslate 需要下載本機模型（一次性，之後完全離線可用）：
-            • 語音辨識 ASR（所選語言）約 600 MB
-            • Silero VAD 約 2 MB
-            • Qwen 翻譯／摘要／提示詞模型 約 2.3 GB
-            合計約 2.9 GB — 建議使用 Wi-Fi。
-            All processing stays on this Mac.
+            只需下載一次，之後離線也能使用。建議使用 Wi-Fi。
+            Needed once, then the app works offline. Wi-Fi is recommended.
+
+            \(vm.modelDownloadList)
             """)
         }
     }
@@ -321,19 +315,26 @@ struct ContentView: View {
             pill("隔離測試 QA", color: .orange)
         } else if vm.isSummarizing {
             pill("整理摘要中… Summarizing", color: CaptionTheme.Palette.pin, spinner: true)
+        } else if vm.isStopping {
+            pill("結束中 Stopping", color: CaptionTheme.Palette.accentSystem, spinner: true)
+        } else if vm.hasNoSource {
+            pill("沒有音訊來源 No source", color: .orange)
         } else {
             switch vm.asrState {
-            case .listening: pill("聆聽中 Listening", color: CaptionTheme.Palette.mic, breathing: true)
+            case .listening:
+                pill("聆聽中 Listening", color: CaptionTheme.Palette.mic, breathing: true).help(vm.modelStageNote)
             case .warming:
                 if vm.captionModelLoadFailed {
                     pill("模型載入失敗 Model load failed", color: .orange)
                 } else {
                     pill("模型載入中 Loading model", color: CaptionTheme.Palette.accentSystem, spinner: true)
+                        .help(vm.modelStageNote)
                 }
             case .loading:   pill("準備中 Preparing", color: CaptionTheme.Palette.accentSystem, spinner: true)
             case .idle:
                 if vm.captionPrewarmInProgress {
                     pill("預熱語音模型 Warming up", color: CaptionTheme.Palette.accentSystem, spinner: true)
+                        .help(vm.modelStageNote)
                 } else {
                     pill("待命 Idle", color: CaptionTheme.Palette.inkTertiary)
                 }
@@ -366,19 +367,23 @@ struct ContentView: View {
                 HStack(spacing: 10) { sourceCards }
                 VStack(spacing: 10) { sourceCards }
             }
-            .disabled(vm.audioSourcesLocked || AppEnvironment.isUIFixture)
+            .disabled(!vm.canToggleSources || AppEnvironment.isUIFixture)
 
         }
     }
 
     @ViewBuilder private var sourceCards: some View {
                 SourceCard(title: "🎤 麥克風 Mic", color: CaptionTheme.Palette.mic,
-                           on: vm.micEnabled, levels: vm.levels, level: \.mic) {
-                    Task { if !AppEnvironment.isUIFixture { await vm.toggleMic() } }
+                           on: vm.settings.captureMicrophone,
+                           closedNote: vm.micEnabled ? nil : vm.closedSourceNote,
+                           levels: vm.levels, level: \.mic) {
+                    Task { if !AppEnvironment.isUIFixture { await vm.toggleSource(.microphone) } }
                 }
                 SourceCard(title: "🔊 系統聲 System", color: CaptionTheme.Palette.accentSystem,
-                           on: vm.systemEnabled, levels: vm.levels, level: \.system) {
-                    Task { if !AppEnvironment.isUIFixture { await vm.toggleSystem() } }
+                           on: vm.settings.captureSystemAudio,
+                           closedNote: vm.systemEnabled ? nil : vm.closedSourceNote,
+                           levels: vm.levels, level: \.system) {
+                    Task { if !AppEnvironment.isUIFixture { await vm.toggleSource(.system) } }
                 }
     }
 
@@ -395,7 +400,7 @@ struct ContentView: View {
         HStack(spacing: 12) {
             mainButton
             HotkeyToggle(title: "浮動字幕 Overlay", keys: "⌃⌥C", isOn: $vm.overlayOn,
-                         help: "在任何 app 上方顯示懸浮字幕，隨時可用 ⌃⌥C 開關。")
+                         help: "在所有 App 上方顯示字幕，隨時按 ⌃⌥C 開關 Captions above every app, ⌃⌥C any time")
         }
     }
 
@@ -412,6 +417,12 @@ struct ContentView: View {
             }
             .buttonStyle(.bordered)
             .disabled(vm.lines.isEmpty)
+            Button { showHistory = true } label: {
+                Label("紀錄 History", systemImage: "clock.arrow.circlepath").font(.system(size: 12.5))
+            }
+            .buttonStyle(.bordered)
+            .disabled(vm.history == nil)
+            .help("開啟、匯出或刪除過去的會議 Past meetings")
         }
     }
 
@@ -444,6 +455,13 @@ struct ContentView: View {
                 }.frame(minWidth: 96)
             }
             .buttonStyle(.borderedProminent).controlSize(.large).tint(CaptionTheme.Palette.stopRec)
+            .disabled(vm.isStopping)
+            // Beside Stop and not in its place, or a double click on Stop would press it.
+            if vm.isCatchingUp {
+                Button("放棄 Discard") { vm.discardUntranscribed() }
+                    .buttonStyle(.bordered).controlSize(.large)
+                    .help("立刻結束，剛才說的話不會辨識 End now, without transcribing what was said")
+            }
         }
     }
 
@@ -455,7 +473,7 @@ struct ContentView: View {
             showSettings = true
         } label: {
             HStack(spacing: 8) {
-                Text(vm.settings.scenario == .video ? "🎬 Video" : "👥 Meeting")
+                Text(vm.settings.scenario == .video ? "🎬 影片 Video" : "👥 會議 Meeting")
                     .font(.system(size: 12, weight: .semibold)).foregroundStyle(CaptionTheme.Palette.inkPrimary)
                 Rectangle().fill(.white.opacity(0.12)).frame(width: 1, height: 12)
                 Text("翻譯 Translate").font(.system(size: 12)).foregroundStyle(CaptionTheme.Palette.inkSecondary)
@@ -478,6 +496,9 @@ struct ContentView: View {
 
     /// Live transcript sharing the overlay visual: source dot + English (primary) +
     /// timestamp + translation (secondary). Shows guidance when idle.
+    ///
+    /// Nothing here animates: with thousands of rows, one animated insertion costs
+    /// about 200 ms of main-thread time.
     private var transcriptArea: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -485,11 +506,14 @@ struct ContentView: View {
                     if vm.lines.isEmpty && vm.interimText.isEmpty {
                         idleGuidance
                     }
+                    if vm.follow.trimmedCount > 0 {
+                        Text("較早的 \(vm.follow.trimmedCount) 句在「紀錄」與匯出中 Earlier lines are in History and exports")
+                            .font(.caption).foregroundStyle(CaptionTheme.Palette.inkTertiary)
+                    }
                     ForEach(vm.lines) { line in
                         TranscriptRow(line: line,
                                       showSpeakerSlot: vm.settings.diarizationEnabled)
                             .id(line.id)
-                            .transition(.opacity)
                     }
                     if !vm.interimText.isEmpty {
                         InterimRow(text: vm.interimText, chinese: vm.interimChinese,
@@ -500,16 +524,57 @@ struct ContentView: View {
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                .animation(.easeOut(duration: 0.2), value: vm.lines.count)
             }
+            // A view replaced in mid-scroll never reports the end of that scroll.
+            .onAppear { isUserScrolling = false }
+            // Another meeting starts from its own top, not from the last scroll position.
+            .id(vm.openMeetingID)
+            .onScrollPhaseChange { _, phase, context in
+                // The last movement can arrive together with the phase that ends it.
+                if isUserScrolling { vm.transcriptScrolled(distanceToEnd: Self.distanceToEnd(context.geometry)) }
+                isUserScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+            }
+            .onScrollGeometryChange(for: Double.self, of: Self.distanceToEnd) { _, distance in
+                if isUserScrolling { vm.transcriptScrolled(distanceToEnd: distance) }
+            }
+            // A window resize wraps the rows again, which changes both sizes.
+            .onScrollGeometryChange(for: [CGSize].self, of: { [$0.containerSize, $0.contentSize] }) { _, _ in
+                scrollToEnd(proxy)
+            }
+            .overlay(alignment: .bottomTrailing) { latestButton(proxy) }
             .frame(maxHeight: .infinity)
             .background(Color(hex: 0x161618), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.05), lineWidth: 1))
-            .onChange(of: vm.lines) { _, _ in
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+            .onChange(of: vm.lines) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: vm.interimText) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: vm.interimChinese) { _, _ in scrollToEnd(proxy) }
+        }
+    }
+
+    private static func distanceToEnd(_ geometry: ScrollGeometry) -> Double {
+        geometry.contentSize.height - geometry.containerSize.height - geometry.contentOffset.y
+    }
+
+    /// Never during the reader's own scrolling: that would end the gesture's
+    /// phase, and the rest of the movement would no longer count as theirs.
+    private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        guard vm.follow.isFollowing, !isUserScrolling else { return }
+        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+    }
+
+    @ViewBuilder
+    private func latestButton(_ proxy: ScrollViewProxy) -> some View {
+        if !vm.follow.isFollowing, vm.asrState.isMeetingActive {
+            Button {
+                vm.followLatest()
+                proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+            } label: {
+                Text("↓ 回到最新 Latest" + (vm.follow.unseenCount > 0 ? "（+\(vm.follow.unseenCount)）" : ""))
+                    .font(.system(size: 12, weight: .semibold))
             }
-            .onChange(of: vm.interimText) { _, _ in proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
-            .onChange(of: vm.interimChinese) { _, _ in proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+            .buttonStyle(.borderedProminent)
+            .tint(CaptionTheme.Palette.accentSystem)
+            .padding(12)
         }
     }
 
@@ -517,9 +582,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("開始即時字幕 Get started").font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(CaptionTheme.Palette.inkSecondary)
-            guidanceStep("1", "選擇音訊來源（麥克風 / 系統聲）Pick a source")
-            guidanceStep("2", "按「開始 Start」開始辨識與翻譯")
-            guidanceStep("3", "開啟「浮動字幕 Overlay」或按 ⌃⌥C 顯示懸浮字幕")
+            guidanceStep("1", "選擇音訊來源：麥克風或系統聲 Pick a source: Mic or System")
+            guidanceStep("2", "按「開始」 Press Start")
+            guidanceStep("3", "按 ⌃⌥C 顯示浮動字幕 Press ⌃⌥C for the floating captions")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 6)
@@ -559,21 +624,27 @@ struct ContentView: View {
     @ViewBuilder
     private var footer: some View {
         if !vm.translationStatus.isEmpty {
-            Text(vm.translationStatus).font(.caption).foregroundStyle(CaptionTheme.Palette.inkSecondary)
+            Text(vm.translationStatus.text).font(.caption).foregroundStyle(vm.translationStatus.color)
         }
         if !vm.modelStatus.isEmpty {
-            Text(vm.modelStatus).font(.caption).foregroundStyle(CaptionTheme.Palette.privacy)
+            Text(vm.modelStatus.text).font(.caption).foregroundStyle(vm.modelStatus.color)
         }
         // The message and, when a permission is what stopped it, the one control
         // that can change the answer. Nothing here opens System Settings on its
         // own — see `PermissionPane`.
         HStack(spacing: 8) {
-            Text(vm.statusMessage).font(.callout).foregroundStyle(CaptionTheme.Palette.inkTertiary)
+            Text(vm.statusMessage.text).font(.callout).foregroundStyle(vm.statusMessage.color)
                 .fixedSize(horizontal: false, vertical: true)
             if let pane = vm.statusAction {
                 Button(PermissionPane.buttonTitle) { pane.open() }
                     .font(.caption)
                     .controlSize(.small)
+                // Screen Recording only takes effect in a new process.
+                if pane == .screenRecording {
+                    Button("重新啟動 Relaunch") { Permissions.relaunchApp() }
+                        .font(.caption)
+                        .controlSize(.small)
+                }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -601,7 +672,10 @@ private struct CaptionDetailsHeight: PreferenceKey {
 private struct SourceCard: View {
     let title: String
     let color: Color
+    /// What the user picked. The device itself may still be closed.
     let on: Bool
+    /// Shown in place of the meter while a picked source is not open.
+    let closedNote: String?
     /// Observed here rather than read from the parent, so a level change repaints
     /// this card alone instead of everything that observes the view model.
     @ObservedObject var levels: LevelMeters
@@ -621,7 +695,12 @@ private struct SourceCard: View {
                 Toggle("", isOn: Binding(get: { on }, set: { _ in action() }))
                     .labelsHidden().toggleStyle(.switch).tint(color)
             }
-            VolumeMeter(level: levels[keyPath: level], color: color, active: on)
+            if on, let closedNote {
+                Text(closedNote).font(.system(size: 11)).foregroundStyle(CaptionTheme.Palette.inkSecondary)
+                    .lineLimit(1).minimumScaleFactor(0.7).frame(height: 16)
+            } else {
+                VolumeMeter(level: levels[keyPath: level], color: color, active: on)
+            }
         }
         .padding(.horizontal, 13).padding(.vertical, 12)
         .background((on ? color.opacity(0.08) : Color.white.opacity(0.03)),
@@ -663,8 +742,7 @@ private struct VolumeMeter: View {
 
 /// Leading geometry shared by every transcript row, so a finalized line, the
 /// in-progress line and their translations all start at the same x — with or
-/// without the speaker column. Each row hardcoding its own indent (it was 13 =
-/// dot + gap) is what misaligned them the moment a speaker label appeared.
+/// without the speaker column.
 private enum TranscriptRowLayout {
     static let dotSize: CGFloat = 6
     static let gap: CGFloat = 7
@@ -698,7 +776,8 @@ private struct TranscriptRow: View {
                 .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 1 }
             Group {
                 if reservesSpeakerSlot {
-                    CaptionSpeakerLabel(name: line.speakerLabel ?? "")
+                    // The name arrives after the text, which must not move then.
+                    CaptionSpeakerLabel(name: line.speakerLabel ?? "", reservesSpace: true)
                 }
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -725,7 +804,7 @@ private struct TranscriptRow: View {
     }
 
     /// Shared cached formatter — building a DateFormatter is expensive and this
-    /// runs for every visible transcript row on every re-render (up to 500 rows).
+    /// runs for every visible transcript row on every re-render.
     private static let clockFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"

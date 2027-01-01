@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import FlowTranslateCore
 import OSLog
@@ -15,10 +16,16 @@ import SwiftUI
   var systemSourceOn = false
   var micEnabled = false
   var systemEnabled = false
-  var statusMessage = ""
+  var statusMessage: StatusLine = ""
   var statusAction: PermissionPane?
-  enum ASRState { case idle, loading }
+  enum ASRState {
+    case idle, loading, listening
+    var isMeetingActive: Bool { self == .listening }
+  }
   var asrState = ASRState.idle
+  let isStopping = false
+  var reopenedAt: [AudioSourceType: [ContinuousClock.Instant]] = [:]
+  let captionModelLoadFailed = false
   var levels = Levels()
   struct Levels {
     var mic = 0
@@ -36,9 +43,10 @@ import SwiftUI
   func drainPromptWorkloads() async { await resetGate?.pause() }
   func endMeeting() async {}
   func cancelRecognitionStartup() {}
-  // INSERT: toggleSystem
+  // INSERT: sources
   // INSERT: resetPrivacyPermissions
   func uninstall() {}
+  func resetRulebook() {}
 
   private static let log = Logger()
   private weak var boundWindow: NSWindow?
@@ -70,6 +78,38 @@ import SwiftUI
   // INSERT: bindMainWindow
   // INSERT: handleWindowClosed
   // INSERT: beginClosingResources
+
+  static func checkStoppedCapture() async {
+    for byUser in [false, true] {
+      var captures: [FixtureCapture] = []
+      let router = AudioRouter(capturerFactory: { _ in
+        captures.append(FixtureCapture())
+        return captures[captures.count - 1]
+      })
+      let vm = CaptureViewModel(router: router)
+      vm.asrState = .listening
+      router.onSourceStopped = { source, byUser in
+        Task { @MainActor in await vm.sourceStopped(source, byUser: byUser) }
+      }
+      func finishOpening(_ index: Int) async {
+        while captures.count <= index { await Task.yield() }
+        while !(await captures[index].gate.entered) { await Task.yield() }
+        await captures[index].gate.resume()
+      }
+      let toggle = Task { await vm.toggleSource(.system) }
+      await finishOpening(0)
+      await toggle.value
+      captures[0].onStopped?(byUser)
+      if !byUser { await finishOpening(1) }
+      await pump(0.7)
+      check(vm.systemEnabled != byUser && captures.count == (byUser ? 1 : 2)
+        && !captures[0].isCapturing && vm.settings.captureSystemAudio
+        && vm.statusMessage.text.contains("Audio source stopped") == byUser,
+        byUser ? "a capture stopped from the menu bar stays closed and says so"
+          : "a capture that ends by itself is reopened once")
+      router.disable(.system)
+    }
+  }
 
   func checkResourceClose() async {
     func makeWindow() -> NSWindow {
@@ -146,7 +186,10 @@ enum Permissions {
     let isCompleteSuccess = true
   }
   static let dictationServices = ["Microphone", "Accessibility"]
-  static let screenRecordingHint = "Permission unavailable"
+  static let didPromptScreenRecording = false
+  static let microphoneStatus = AVAuthorizationStatus.authorized
+  static func screenRecordingHint(askedBefore: Bool) -> String { "Permission unavailable" }
+  static func ensureMicrophone() async -> Bool { true }
   static func requestScreenRecordingOnce() async -> Bool { true }
   static func resetPrivacyPermissions(services: [String]?) -> ResetReport { .init() }
 }
@@ -239,13 +282,9 @@ enum PromptDictation {
   static func language(for settings: CaptionSettings) -> String { settings.firstLanguage }
 }
 
-enum RulebookStore {
-  static func reset() {}
-}
-
 enum AppEnvironment { static let isUIFixture = true }
-enum PermissionPane { case screenRecording }
-enum AudioCaptureError: Error { case systemAudioUnavailable }
+enum PermissionPane { case microphone, screenRecording }
+enum AudioCaptureError: Error { case microphoneFailed, systemAudioUnavailable }
 
 actor CaptureGate {
   private(set) var entered = false
@@ -266,6 +305,7 @@ class FixtureCapture: AudioCapturing {
   var source: AudioSourceType { .system }
   var isCapturing = false
   var onChunk: ((AudioChunk) -> Void)?
+  var onStopped: ((_ byUser: Bool) -> Void)?
   let gate = CaptureGate()
   func start() async throws {
     await gate.pause()
@@ -283,7 +323,8 @@ final class SystemAudioTap: FixtureCapture {}
     let resetGate = resetSystem ? nil : CaptureGate()
     let router = AudioRouter(capturerFactory: { _ in capture })
     let vm = CaptureViewModel(router: router, resetGate: resetGate)
-    let toggle = Task { await vm.toggleSystem() }
+    vm.asrState = .listening
+    let toggle = Task { await vm.toggleSource(.system) }
     while !(await capture.gate.entered) { await Task.yield() }
     let reset = Task {
       await vm.resetPrivacyPermissions(services: resetSystem ? nil : Permissions.dictationServices)
@@ -305,7 +346,7 @@ final class SystemAudioTap: FixtureCapture {}
     let expected = !resetSystem
     check(
       vm.systemEnabled == expected && router.activeSources.contains(.system) == expected
-        && capture.isCapturing == expected,
+        && capture.isCapturing == expected && vm.settings.captureSystemAudio == expected,
       "reset scope leaves switch and actual capture consistent")
     router.disable(.system)
   }

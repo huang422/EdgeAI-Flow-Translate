@@ -103,8 +103,7 @@ public struct PromptRule: Codable, Sendable, Equatable, Identifiable {
     public var paths: [String]
     /// Whether obeying this rule means *not* doing the obvious thing.
     ///
-    /// This is the one field that changes how a rule is rendered rather than
-    /// what it says. Compact Constraint Encoding for LLM Code Generation
+    /// Compact Constraint Encoding for LLM Code Generation
     /// (arXiv 2604.07192; 6 rounds, 11 models, 830+ invocations) found that
     /// symbol-versus-sentence encoding makes no measurable difference to whether
     /// a constraint is obeyed (Cliff's δ < 0.01) — but that **counter-intuitive
@@ -112,19 +111,17 @@ public struct PromptRule: Codable, Sendable, Equatable, Identifiable {
     /// ones reach 99%+, regardless of encoding**. Compliance is a property of
     /// the constraint, not of its formatting.
     ///
-    /// So a rule marked here is never emitted as a bare symbol. It gets its full
-    /// wording plus its `rationale`, because Anthropic's prompting guide finds
-    /// that stating *why* an instruction exists outperforms stating it alone.
-    /// The tokens are spent where they are the only thing that helps.
+    /// So a rule marked here compresses to a symbol like any other, but needs a
+    /// `rationale`, because Anthropic's prompting guide finds that stating *why* an
+    /// instruction exists outperforms stating it alone.
     public var counterIntuitive: Bool
-    /// Why the rule exists. Emitted alongside counter-intuitive rules.
+    /// Why the rule exists. Written after the rule's wording, wherever that is
+    /// written out.
     public var rationale: String?
     /// The same reason in Traditional Chinese.
     ///
-    /// Required wherever `rationale` is set, and a test enforces it. The eleven
-    /// counter-intuitive rules compress to `SYMBOL — reason`, so without this the
-    /// reason is the one part of a Chinese prompt with no Chinese form:
-    /// `WEB_SEARCH — training data has a cutoff…`.
+    /// Required wherever `rationale` is set, and a test enforces it. Without it the
+    /// reason is the one part of a Chinese rules file with no Chinese form.
     public var rationaleZhHant: String?
     /// The same rule stated as what to do rather than what to avoid.
     ///
@@ -291,8 +288,7 @@ public struct PromptRule: Codable, Sendable, Equatable, Identifiable {
         var issues: [String] = []
         if SymbolCompressor.isNegated(description), !SymbolCompressor.isNegated(positive) {
             issues.append(
-                "`\(symbol)` 的正面說法沒有保留禁止語氣，會讓 prompt 讀起來像沒有這條限制。"
-                + " The positive form drops the prohibition."
+                "`\(symbol)` 的正面說法沒有保留禁止的意思 The positive form drops the prohibition."
             )
         }
         let named = LexicalCompressor.codeSpans(in: description)
@@ -300,7 +296,7 @@ public struct PromptRule: Codable, Sendable, Equatable, Identifiable {
             .filter { $0.count > 1 }
         let lowered = positive.lowercased()
         for term in Set(named) where !lowered.contains(term.lowercased()) {
-            issues.append("`\(symbol)` 的正面說法漏掉了 `\(term)`. The positive form drops `\(term)`.")
+            issues.append("`\(symbol)` 的正面說法漏掉 The positive form drops: `\(term)`")
         }
         return issues
     }
@@ -335,25 +331,22 @@ public struct PromptRule: Codable, Sendable, Equatable, Identifiable {
     public func validationErrors() -> [String] {
         var errors: [String] = []
         if symbol.isEmpty {
-            errors.append("A rule is missing its symbol.")
+            errors.append("有一條規則沒有符號 A rule has no symbol.")
         } else if !PromptRulebook.isValidSymbol(symbol) {
-            errors.append("`\(symbol)` is not a valid symbol — use UPPER_SNAKE_CASE.")
+            errors.append("`\(symbol)` 只能用大寫字母、數字和底線 can only have capitals, digits and underscores.")
         }
         if description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            errors.append("`\(symbol)` has no description.")
+            errors.append("`\(symbol)` 沒有定義 has no description.")
         }
         if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            errors.append("`\(symbol)` has no source. Every rule must be traceable.")
+            errors.append("`\(symbol)` 沒有來源 has no source.")
         }
         if rationale != nil, rationaleZhHant == nil {
-            errors.append("`\(symbol)` 有英文理由但沒有中文理由。 `\(symbol)` has an English "
-                + "rationale with no Traditional Chinese one, so a Chinese prompt would "
-                + "carry an English reason.")
+            errors.append("`\(symbol)` 的理由只有英文 has its reason only in English.")
         }
         errors += positiveFormIssues()
         errors += deadPhrasings().map {
-            "`\(symbol)` 的口語變體「\($0)」永遠比對不到。"
-                + " Phrasing \"\($0)\" can never match — it needs two informative words."
+            "`\(symbol)` 的口語說法太短，比對不到 This phrasing is too short to match: \($0)"
         }
         return errors
     }
@@ -501,41 +494,42 @@ public struct PromptRulebook: Codable, Sendable, Equatable {
         return symbol.allSatisfy { ($0.isUppercase && $0.isASCII) || $0 == "_" || ($0.isNumber && $0.isASCII) }
     }
 
-    /// Every problem across the book, including duplicate identifiers. Reported
-    /// rather than thrown so one bad row never blocks the rest.
-    public func validationErrors() -> [String] {
-        var errors: [String] = []
+    /// What the editor shows about the book, read in one pass because it redraws
+    /// on every keystroke.
+    public struct Validation: Sendable, Equatable {
+        /// Every problem, including duplicate identifiers. Reported rather than
+        /// thrown so one bad row never blocks the rest.
+        public var errors: [String] = []
+        /// Rules that have something wrong with them, for the editor to flag.
+        public var invalidRuleIDs: Set<UUID> = []
+        /// Whether every problem is one `repairingPhrasings` can fix.
+        public var isRepairable = false
+    }
+
+    public func validation() -> Validation {
+        var result = Validation()
         var seen = Set<String>()
+        var repairable = 0
         for rule in rules {
-            errors += rule.validationErrors()
+            let errors = rule.validationErrors()
+            if !errors.isEmpty {
+                result.errors += errors
+                result.invalidRuleIDs.insert(rule.id)
+                repairable += rule.deadPhrasings().count
+            }
             guard !rule.symbol.isEmpty else { continue }
             if !seen.insert(rule.symbol).inserted {
-                errors.append("`\(rule.symbol)` is defined more than once.")
+                result.errors.append("`\(rule.symbol)` 重複定義 is defined more than once.")
             }
             for alias in rule.aliases where !seen.insert(alias).inserted {
-                errors.append("`\(alias)` collides with another symbol.")
+                result.errors.append("`\(alias)` 與另一個符號相同 is also another symbol.")
             }
         }
-        return errors
+        result.isRepairable = !result.errors.isEmpty && result.errors.count == repairable
+        return result
     }
 
-    public mutating func merge(_ other: PromptRulebook) {
-        let existing = symbols
-        rules += other.rules.filter { !existing.contains($0.symbol) }
-    }
-
-    /// Rules that have something wrong with them, for the editor to flag.
-    public var invalidRuleIDs: Set<UUID> {
-        Set(rules.filter { !$0.validationErrors().isEmpty }.map(\.id))
-    }
-
-    /// Whether every problem in this book is one `repairingPhrasings` can fix.
-    public var issuesAreRepairable: Bool {
-        !validationErrors().isEmpty
-            && rules.allSatisfy { rule in
-                rule.validationErrors().count == rule.deadPhrasings().count
-            }
-    }
+    public func validationErrors() -> [String] { validation().errors }
 
     /// Replace unmatchable phrasings with the reference book's corrected ones.
     ///

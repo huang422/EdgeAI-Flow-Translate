@@ -6,22 +6,15 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
     public let source: AudioSourceType = .microphone
     public private(set) var isCapturing: Bool = false
     public var onChunk: ((AudioChunk) -> Void)?
+    public var onStopped: ((_ byUser: Bool) -> Void)?
 
     // No voice processing here, and that is a decision rather than an omission.
     //
-    // `setVoiceProcessingEnabled(true)` gives Apple's echo cancellation, noise
-    // suppression and automatic gain — the chain the system's own dictation is
-    // fed through — and it was switched on for dictation for exactly that
-    // reason. It stopped audio reaching the recognizer altogether: enabling it
-    // turns the engine into a VPIO graph, which opens the output device and pulls
-    // its render cycle from there, and this engine has no output chain at all —
-    // only a tap on the input node. The engine starts, reports no error, and
-    // never delivers a buffer.
-    //
-    // Making it work needs a real graph (input connected through to a silent
-    // mixer) so the I/O cycle has something to pull, which is a change to how
-    // capture is built and not a flag. Until then the raw microphone is what
-    // every source uses, and it is what works.
+    // `setVoiceProcessingEnabled(true)` turns the engine into a VPIO graph, which
+    // pulls its render cycle from the output device, and this engine has no output
+    // chain — only a tap on the input node. The engine starts, reports no error, and
+    // never delivers a buffer. It would need the input connected through to a silent
+    // mixer, so that the I/O cycle has something to pull.
 
     /// Recreated on demand, not created once.
     ///
@@ -35,18 +28,17 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
 
     /// Guards `engine` and `stopRequested`.
     ///
-    /// `start()` gained a suspension point when the retry below was added, and
-    /// `AudioRouter` is `@unchecked Sendable` with no isolation of its own — so
-    /// `stop()` can now genuinely run on another thread while `start()` is parked
-    /// mid-way through, reading `engine` as the other reassigns it.
+    /// `start()` suspends in the retry below, and `AudioRouter` is `@unchecked
+    /// Sendable` with no isolation of its own — so `stop()` can run on another thread
+    /// while `start()` is parked mid-way through, reading `engine` as the other
+    /// reassigns it.
     private let lock = NSLock()
     /// Set by `stop()` so a `start()` suspended across the retry can notice it.
     ///
-    /// Without it the stop was a silent no-op: it hit `guard isCapturing` while
-    /// that was still false, returned, and `start()` then resumed and installed
-    /// the tap anyway — leaving the microphone and its recording indicator live
-    /// with no session left to turn them off. The window is exactly the case the
-    /// retry exists for: the first ⌃⌥Space after granting microphone access.
+    /// Otherwise `start()` resumes and installs the tap anyway, leaving the
+    /// microphone and its recording indicator live with no session left to turn them
+    /// off. The window is exactly the case the retry exists for: the first ⌃⌥Space
+    /// after granting microphone access.
     private var stopRequested = false
     /// Whether a tap is currently installed on the engine's input bus.
     ///
@@ -55,6 +47,7 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
     /// `stop()` decides on, so "there is something to tear down" and "the session
     /// is fully up" stop being the same question.
     private var tapInstalled = false
+    private var configurationObserver: NSObjectProtocol?
 
     public init() {}
 
@@ -64,20 +57,13 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
 
         // Validated before the tap goes on, because `installTap` does not fail —
         // it raises an **Objective-C exception**, which Swift cannot catch, so an
-        // invalid format is an immediate `abort()`. That is a real crash from the
-        // field: `MicCapture.start` → `installTapOnBus` → `objc_exception_throw`
-        // → `abort`, on the first ⌃⌥Space of a fresh install.
-        //
-        // The old guard checked the sample rate alone, and the sample rate is not
-        // the one that goes wrong: a node with no usable input reports 44100 Hz
-        // and **zero channels**, which passes that check and raises inside
-        // AVFoundation. Both the node's own format and the hardware format have
-        // to be complete, since the engine validates the tap against both.
+        // invalid format is an immediate `abort()`. The sample rate alone proves
+        // nothing: a node with no usable input reports 44100 Hz and **zero
+        // channels**.
         var input = lock.withLock { engine.inputNode }
         if !Self.isUsable(input) {
-            // One retry on a rebuilt engine. Immediately after the permission
-            // dialog is accepted the old engine still holds the pre-grant device
-            // state, and this is the moment the crash was reported at.
+            // One retry on a rebuilt engine: right after the permission dialog is
+            // accepted, this one still holds the pre-grant device state.
             input = lock.withLock {
                 engine = AVAudioEngine()
                 return engine.inputNode
@@ -93,15 +79,35 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
         guard Self.isUsable(input) else {
             throw AudioCaptureError.noInputAvailable
         }
+        watchConfiguration(of: input)
         try openTap(on: input)
         isCapturing = true
         // Re-checked once more: `engine.start()` is not instant, and a `stop()`
         // that ran entirely before this line would otherwise leave the microphone
         // open behind it. Exactly one of the two tears the session down.
-        if lock.withLock({ stopRequested }) {
+        // A device change during the start stops the engine before anyone listens for it.
+        if lock.withLock({ stopRequested || !engine.isRunning }) {
             stop()
             throw AudioCaptureError.noInputAvailable
         }
+    }
+
+    /// The engine stops itself when the input device or its format changes, and
+    /// reports it only through this notification.
+    private func watchConfiguration(of input: AVAudioInputNode) {
+        let engine = lock.withLock { self.engine }
+        let format = input.outputFormat(forBus: 0)
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            // Tearing the engine down inside its own callback can deadlock.
+            DispatchQueue.main.async {
+                guard let self, self.isCapturing,
+                      !engine.isRunning || input.outputFormat(forBus: 0) != format else { return }
+                self.onStopped?(false)
+            }
+        }
+        lock.withLock { configurationObserver = observer }
     }
 
     /// Install the tap and start the engine — or leave nothing behind.
@@ -144,18 +150,15 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
         // in its retry sleep aborts instead of opening a microphone the caller
         // has already given up on.
         //
-        // The teardown is gated on the **tap**, not on `isCapturing`. Gating it
-        // on `isCapturing` was the bug the flag was added to fix, still in place:
-        // `start()` sets that only after `installTap` and the multi-millisecond
-        // `engine.start()`, so a `stop()` landing in between saw `false`, returned
-        // without removing the tap, and left the microphone — and the menu-bar
-        // recording indicator — live with no session left to close them.
-        // `tapInstalled` is written the instant the tap goes on, so it covers
-        // that window; and it still skips the work when nothing was ever
-        // installed, which keeps `disable(.microphone)` on an idle capture from
-        // instantiating an input node for no reason.
+        // The teardown is gated on the **tap**, not on `isCapturing`, which
+        // `start()` sets only after the multi-millisecond `engine.start()`. It still
+        // skips the work when nothing was ever installed, which keeps
+        // `disable(.microphone)` on an idle capture from instantiating an input node
+        // for no reason.
         let engine = lock.withLock { () -> AVAudioEngine? in
             stopRequested = true
+            configurationObserver.map(NotificationCenter.default.removeObserver)
+            configurationObserver = nil
             guard tapInstalled else { return nil }
             tapInstalled = false
             return self.engine
@@ -183,8 +186,19 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
     }
 }
 
-public enum AudioCaptureError: Error {
+public enum AudioCaptureError: LocalizedError {
     case noInputAvailable
-    case permissionDenied
+    case microphoneFailed
     case systemAudioUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .noInputAvailable:
+            return "找不到麥克風，請檢查輸入裝置 No microphone. Check the input."
+        case .microphoneFailed:
+            return "麥克風無法開啟，請重新連接 Could not open it. Please reconnect."
+        case .systemAudioUnavailable:
+            return "無法擷取，請檢查「螢幕錄製」權限後再試 Capture failed. Check Screen Recording and try again."
+        }
+    }
 }

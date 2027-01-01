@@ -1,53 +1,27 @@
 import Foundation
 
 /// A generated name for a diarized speaker.
-///
-/// Two forms, because the two places a speaker name appears have very different
-/// amounts of room. The floating caption band reserves a fixed column on every
-/// row — including rows that have no label yet — so a wide column is a permanent
-/// tax on the caption text beside it. The transcript window and the export have
-/// space to spare.
 public struct SpeakerName: Sendable, Equatable, Hashable {
     /// The model half — `Claude`, `Qwen`.
     public let model: String
     /// The fruit half — `Mango`, `Peach`.
     public let fruit: String
-    /// Whether `model` alone identifies this speaker in this session. True for
-    /// the first ten, who are drawn without replacement; false afterwards, once
-    /// the pools have to start repeating.
-    public let modelIsUnique: Bool
 
-    public init(model: String, fruit: String, modelIsUnique: Bool = true) {
+    public init(model: String, fruit: String) {
         self.model = model
         self.fruit = fruit
-        self.modelIsUnique = modelIsUnique
     }
 
     /// `Claude Mango`. Used in the transcript, the summary and the export.
     public var full: String { "\(model) \(fruit)" }
 
-    /// The model half alone: `Claude`, or the whole `Speaker 11` past the pools.
-    ///
-    /// No longer what either speaker column renders — both stack the two halves
-    /// instead, which costs less width (54 pt against 61 at the default size) and
-    /// keeps the whole name. Kept because "the identifying half" is a real thing
-    /// to ask a name for, and because `modelIsUnique` is the property that makes
-    /// drawing without replacement worth doing.
-    public var short: String { modelIsUnique ? model : full }
-
-    /// The full name broken at the join: `Claude` above `Mango`.
+    /// A name broken at the join: `Claude` above `Mango`.
     ///
     /// Which is how both speaker columns render it. A name in one line has to
     /// reserve its whole width on **every** row of the caption band — including
     /// the rows with no speaker — and the band only has 600 pt of caption to
     /// spend. Two stacked halves need the width of the wider *half*, about 55 pt
-    /// instead of 95, and nothing is abbreviated away: `Claude Mango` and
-    /// `Claude Peach` stay distinguishable, which showing the model half alone
-    /// could not promise once the pools were exhausted.
-    public var wrapped: String { Self.wrapping(full) }
-
-    /// The same treatment for a label that arrives as a plain string — a
-    /// restored transcript line, an exported record read back in.
+    /// instead of 95, and nothing is abbreviated away.
     ///
     /// Splits at the **last** space, so `Speaker 11` wraps to `Speaker` above
     /// `11` and a name that somehow contains two spaces still yields two lines.
@@ -63,21 +37,12 @@ public struct SpeakerName: Sendable, Equatable, Hashable {
 /// name is easier to hold in your head across a meeting, and easier to correct
 /// afterwards in the transcript.
 ///
-/// **The first ten speakers draw both halves without replacement**, which is
-/// stricter than only avoiding repeated pairs, and deliberately so:
+/// **The first ten speakers draw both halves without replacement**: a reader who
+/// skims confuses two names that differ in one word only.
 ///
-/// - The caption band shows the model half alone, so that half has to identify
-///   the speaker by itself. `Claude Mango` and `Claude Peach` would both render
-///   as `Claude` there.
-/// - A pair-unique scheme lets two speakers differ by their second word only,
-///   which is exactly the pair a reader skimming a transcript confuses.
-///
-/// Ten covers any real meeting on one audio source. Past ten the pools are
-/// exhausted and numbering resumes — `Speaker 11`, `Speaker 12` — rather than
-/// repeating a half. A repeated half is worse than a number here: two speakers
-/// both rendering as `Claude` in the band is a name that has stopped naming
-/// anything, and by the eleventh distinct voice on one source the diarizer's
-/// answer is doubtful anyway, so a plain number is the honest label.
+/// Ten covers any real meeting. Past ten the pools are exhausted and numbering
+/// resumes — `Speaker 11`, `Speaker 12`. By the eleventh distinct voice the
+/// diarizer's answer is doubtful anyway, so a plain number is the honest label.
 public struct SpeakerNamer: Sendable {
 
     public static let models = [
@@ -120,11 +85,11 @@ public struct SpeakerNamer: Sendable {
            let fruit = pick(Self.fruits.filter { !usedFruits.contains($0) }) {
             usedModels.insert(model)
             usedFruits.insert(fruit)
-            return SpeakerName(model: model, fruit: fruit, modelIsUnique: true)
+            return SpeakerName(model: model, fruit: fruit)
         }
         // Pools exhausted. Numbered from the running total, so the eleventh
         // speaker is `Speaker 11` and no number is ever handed out twice.
-        return SpeakerName(model: "Speaker", fruit: "\(assigned.count + 1)", modelIsUnique: false)
+        return SpeakerName(model: "Speaker", fruit: "\(assigned.count + 1)")
     }
 
     private func pick(_ available: [String]) -> String? {
@@ -146,25 +111,7 @@ public struct SpeakerNamer: Sendable {
         usedFruits = []
     }
 
-    /// Every full name the generator can produce.
-    ///
-    /// Exists so the UI can size its fixed-width speaker column by *measuring*
-    /// rather than guessing. Character count is not width — `DeepSeek` and
-    /// `Nemotron` are both eight characters and `DeepSeek` renders wider — and a
-    /// column sized from a guess truncates the labels it exists to show. That
-    /// mistake is already documented in `CaptionTheme.speakerSlotWidth`; this
-    /// keeps the fix available rather than repeating it.
-    public static var allFullNames: [String] {
-        models.flatMap { model in fruits.map { "\(model) \($0)" } }
-    }
-
-    /// Every short (band) name the generator can produce.
-    public static var allShortNames: [String] { models }
-
-    /// Every half a wrapped name can put on one line.
-    ///
-    /// Exists so a column that stacks the halves can be measured the same way
-    /// the one-line column was — by trying every candidate — rather than by
-    /// assuming the halves are narrower than the whole and guessing by how much.
+    /// Every half a wrapped name can put on one line, so the UI can measure its speaker
+    /// column. Character count is not width: `DeepSeek` renders wider than `Nemotron`.
     public static var allNameHalves: [String] { models + fruits + ["Speaker", "88"] }
 }

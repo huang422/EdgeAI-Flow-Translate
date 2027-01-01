@@ -37,13 +37,9 @@ import Testing
         // The ordering that the per-class ratios exist to express, measured on
         // equal-length inputs so only density is being compared.
         //
-        // Digits above Han, not below it. This test used to assert the opposite,
-        // from the intuition that nothing tokenizes worse than CJK. Measured
-        // against the Qwen3 BPE the app actually ships: a digit run is split one
-        // token per digit (1.00 characters per token on a pure probe) while Han
-        // merges common two-character words (1.29). Digits are the densest class
-        // there is, and the old `digitCharsPerToken = 2.0` understated a version
-        // string or a line number by half.
+        // Digits above Han, not below it. Measured against the Qwen3 BPE the app
+        // ships: a digit run is split one token per digit (1.00 characters per token
+        // on a pure probe) while Han merges common two-character words (1.29).
         let length = 36
         let letters = TokenEstimator.estimate(String(repeating: "a", count: length))
         let digits = TokenEstimator.estimate(String(repeating: "7", count: length))

@@ -14,10 +14,9 @@ import FlowTranslateCore
 /// * **One language per call** — English and Traditional Chinese are produced by
 ///   two separate generations. A single, focused task gives a small model far
 ///   better language adherence and structure than asking for both at once.
-/// * **Tolerant parsing** — the model is asked for JSON, but the output is parsed
-///   with a balanced-brace extractor and, if that still fails, the prose is shown
-///   as the overview. A stray character (the old `Unexpected character '<'`
-///   crash) can no longer fail the whole summary.
+/// * **Tolerant parsing** — the model is asked for JSON, and `SummaryParser` keeps
+///   every field it can read. Prose becomes the overview; a language whose JSON
+///   is unreadable gets the built-in summary.
 ///
 /// It shares the one `QwenModelHost` with live translation, so the model is loaded
 /// at most once; the owner (`CaptureViewModel`) frees it after the summary.
@@ -58,13 +57,17 @@ public final class MLXMeetingSummarizer: MeetingSummarizing {
         progress?(0.6)
 
         // ---- Reduce: one structured summary per language ----
-        let english = try await summarizeOne(condensed, language: .english, sessionId: session.id)
+        let english = await summarizeOne(condensed, language: .english, sessionId: session.id)
         try Task.checkCancellation()
         progress?(0.8)
-        let chinese = try await summarizeOne(condensed, language: .chinese, sessionId: session.id)
+        let chinese = await summarizeOne(condensed, language: .chinese, sessionId: session.id)
         try Task.checkCancellation()
+        guard english != nil || chinese != nil else { throw SummarizerError.invalidOutput }
+        // One unreadable answer must not cost the other language its summary.
+        let builtIn = try await ExtractiveSummarizer()
+            .summarizeBilingual(session: session, segments: segments, progress: nil)
         progress?(1.0)
-        return (english, chinese)
+        return (english ?? builtIn.english, chinese ?? builtIn.chinese)
     }
 
     // MARK: - Map (condense)
@@ -92,32 +95,22 @@ public final class MLXMeetingSummarizer: MeetingSummarizing {
 
     // MARK: - Reduce (one language)
 
-    /// Generate a structured summary for a single language, parse it tolerantly and
-    /// fall back to showing the prose if the model didn't return clean JSON.
-    private func summarizeOne(_ condensed: String, language: Lang, sessionId: UUID) async throws -> Summary {
+    /// Generate a structured summary for a single language, or `nil` when the model
+    /// produced nothing (load/OOM) or something that cannot be read.
+    private func summarizeOne(_ condensed: String, language: Lang, sessionId: UUID) async -> Summary? {
         let user = condensed + "\n\n———\n" + Self.reduceReminder(language)
         guard let raw = await host.generate(
             system: Self.reduceSystemPrompt(language), user: user,
             maxTokens: 1600, temperature: 0.4
-        )?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty else {
-            // The model produced nothing (load/OOM) — let the caller use the
-            // extractive fallback for both languages.
-            throw SummarizerError.invalidOutput
-        }
-
-        if let dto = decodeSummary(from: raw), let summary = summary(from: dto, sessionId: sessionId),
-           !summary.overview.isEmpty || !summary.keyPoints.isEmpty {
-            return summary
-        }
-        // Graceful degradation: the model wrote prose (or imperfect JSON). Show it
-        // as the overview instead of failing the whole summary.
-        return Summary(sessionId: sessionId, overview: salvageProse(raw), modelName: modelId)
+        ) else { return nil }
+        return SummaryParser.summary(from: raw, sessionId: sessionId, modelName: modelId)
     }
 
     // MARK: - Transcript shaping
 
     private func transcriptLines(_ segments: [TranscriptSegment]) -> [String] {
-        segments.compactMap { seg in
+        // Repeating a name before every sentence would use up the text budget.
+        segments.joinedBySpeaker().compactMap { seg in
             let src = seg.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !src.isEmpty else { return nil }
             let speaker = seg.speakerLabel.map { "\($0): " } ?? ""
@@ -139,103 +132,6 @@ public final class MLXMeetingSummarizer: MeetingSummarizing {
         }
         if !current.isEmpty { chunks.append(current) }
         return chunks.isEmpty ? [""] : chunks
-    }
-
-    // MARK: - JSON parsing (tolerant)
-
-    private struct SummaryDTO: Decodable {
-        var title: String?
-        var overview: String?
-        var keyPoints: [String]?
-        var decisions: [String]?
-        var actionItems: [ActionItemDTO]?
-        var qa: [QADTO]?
-        var glossary: [GlossaryDTO]?
-    }
-    private struct ActionItemDTO: Decodable { var text: String; var owner: String?; var due: String? }
-    private struct QADTO: Decodable { var question: String; var answer: String }
-    private struct GlossaryDTO: Decodable { var term: String; var definition: String }
-
-    /// Decode the best JSON object in the text: scan every top-level `{ … }`
-    /// (ignoring code fences and any prose/braces around them) and return the first
-    /// one that yields a summary with actual content. This is robust to the model
-    /// adding commentary, code fences, or trailing junk after the object.
-    private func decodeSummary(from raw: String) -> SummaryDTO? {
-        for json in Self.jsonObjects(in: raw) {
-            guard let data = json.data(using: .utf8),
-                  let dto = try? JSONDecoder().decode(SummaryDTO.self, from: data) else { continue }
-            let hasContent = !(dto.overview?.isEmpty ?? true)
-                || !(dto.keyPoints?.isEmpty ?? true)
-                || !(dto.title?.isEmpty ?? true)
-            if hasContent { return dto }
-        }
-        return nil
-    }
-
-    /// Every top-level `{ … }` slice in the text, in order. Braces inside string
-    /// literals are skipped so trailing content (`}…<…`) can't corrupt a slice the
-    /// way a naive first-`{`/last-`}` search did (the old `Unexpected '<'` crash).
-    static func jsonObjects(in raw: String) -> [String] {
-        var objects: [String] = []
-        var depth = 0, inString = false, escaped = false
-        var start: String.Index?
-        var i = raw.startIndex
-        while i < raw.endIndex {
-            let c = raw[i]
-            if inString {
-                if escaped { escaped = false }
-                else if c == "\\" { escaped = true }
-                else if c == "\"" { inString = false }
-            } else if c == "\"" {
-                inString = true
-            } else if c == "{" {
-                if depth == 0 { start = i }
-                depth += 1
-            } else if c == "}", depth > 0 {
-                depth -= 1
-                if depth == 0, let s = start { objects.append(String(raw[s...i])); start = nil }
-            }
-            i = raw.index(after: i)
-        }
-        return objects
-    }
-
-    /// Turn non-JSON (or unparseable) model output into a readable overview: drop
-    /// code fences and trim. Never empty.
-    private func salvageProse(_ raw: String) -> String {
-        var s = raw
-        for fence in ["```json", "```JSON", "```"] {
-            s = s.replacingOccurrences(of: fence, with: "")
-        }
-        let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? raw : cleaned
-    }
-
-    private func summary(from dto: SummaryDTO, sessionId: UUID) -> Summary? {
-        var overview = dto.overview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let title = dto.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            overview = overview.isEmpty ? title : "【\(title)】\n\(overview)"
-        }
-        return Summary(
-            sessionId: sessionId,
-            overview: overview,
-            keyPoints: (dto.keyPoints ?? []).cleaned,
-            decisions: (dto.decisions ?? []).cleaned,
-            actionItems: (dto.actionItems ?? []).compactMap {
-                let t = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return t.isEmpty ? nil : ActionItem(text: t, owner: $0.owner?.nilIfBlank, due: $0.due?.nilIfBlank)
-            },
-            qa: (dto.qa ?? []).compactMap {
-                let q = $0.question.trimmingCharacters(in: .whitespacesAndNewlines)
-                let a = $0.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (q.isEmpty && a.isEmpty) ? nil : QAPair(question: q, answer: a)
-            },
-            glossary: (dto.glossary ?? []).compactMap {
-                let term = $0.term.trimmingCharacters(in: .whitespacesAndNewlines)
-                return term.isEmpty ? nil : GlossaryTerm(term: term, definition: $0.definition.trimmingCharacters(in: .whitespacesAndNewlines))
-            },
-            modelName: modelId
-        )
     }
 
     public enum SummarizerError: Error { case invalidOutput }
@@ -290,6 +186,8 @@ public final class MLXMeetingSummarizer: MeetingSummarizing {
           "qa": [{"question": "a notable question raised", "answer": "the answer given"}],
           "glossary": [{"term": "a key term, name or acronym", "definition": "a brief explanation"}]
         }
+        A name before a colon, such as "Claude Mango:", is a made-up label for a real person who \
+        spoke, never an AI product or model. \
         Use an empty array [] for any section that does not apply to this content. Base \
         everything strictly on the transcript and do not invent facts. \(languageRule)
         """
@@ -308,20 +206,4 @@ public final class MLXMeetingSummarizer: MeetingSummarizing {
 
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
-    var nilIfBlank: String? {
-        let t = trimmingCharacters(in: .whitespacesAndNewlines)
-        return (t.isEmpty || t.lowercased() == "null") ? nil : t
-    }
-}
-
-private extension Array where Element == String {
-    /// Trim, drop blanks and de-duplicate while preserving order.
-    var cleaned: [String] {
-        var seen = Set<String>()
-        return compactMap { s -> String? in
-            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty, seen.insert(t).inserted else { return nil }
-            return t
-        }
-    }
 }

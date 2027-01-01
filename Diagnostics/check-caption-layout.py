@@ -56,16 +56,30 @@ def main():
         assert fixture.count(marker) == 1, f"Missing unique fixture marker: {name}"
         fixture = fixture.replace(marker, value)
     vm = (root / "FlowTranslate/UI/CaptureViewModel.swift").read_text()
-    fixture = fixture.replace("// INSERT: handleFinalized", declaration(vm, "private func handleFinalized("))
+    fixture = fixture.replace("// INSERT: caption events", "\n".join(
+        declaration(vm, "private func " + name + "(") for name in (
+            "cleaned", "handleInterim", "showLive", "handleFinalized", "handleSpeaker",
+            "clearDisplayedInterim", "promoteNextInterim", "resetInterimTranslationPipeline",
+            "applyTranslation", "showDraft", "translationFailed", "scheduleInterimTranslation",
+            "tryFireInterim", "fireInterim"))
+        + "\n" + declaration(vm, "private struct AppleRequest")
+        + "\n" + next(line for line in vm.splitlines() if "static let draftDeadline" in line))
     fixture = declaration(vm, "struct CaptionLine: Identifiable, Equatable") + "\n" + fixture
-    source = (root / "FlowTranslate/Translation/TranslationService.swift").read_text() + "\n" + (root / "FlowTranslate/UI/CaptionTheme.swift").read_text() + "\n" + overlay + "\n" + fixture
+    source = (root / "FlowTranslate/Translation/TranslationService.swift").read_text() + "\n" + (root / "FlowTranslate/UI/CaptionTheme.swift").read_text() + "\n" + (root / "FlowTranslate/UI/StatusLine.swift").read_text() + "\n" + overlay + "\n" + fixture
     settings = (root / "FlowTranslate/UI/SettingsView.swift").read_text()
     settings = settings.replace('.keyboardShortcut(.defaultAction)', '.keyboardShortcut(.defaultAction).settingsProbe("done")')
     settings = settings.replace('.pickerStyle(.segmented)\n            .padding(12)', '.pickerStyle(.segmented).settingsProbe("sectionPicker")\n            .padding(12)', 1)
     settings = settings.replace(".formStyle(.grouped)", '.formStyle(.grouped).settingsProbe("promptForm")', 2)
     settings = settings.replace('.settingsProbe("promptForm")', '.settingsProbe("captionsForm")', 1)
     settings_fixture = (root / "Diagnostics/SettingsLayoutFixture.swift.in").read_text()
-    for method in ("toggleSystem", "resetPrivacyPermissions", "prepareForTermination", "bindMainWindow"):
+    settings_fixture = settings_fixture.replace("// INSERT: sources", "\n".join(
+        declaration(vm, "    " + signature) for signature in (
+            "var canToggleSources: Bool", "func toggleSource(", "private static func name(of",
+            "private static func permission(for", "private func isChosen(", "private func choose(",
+            "private func reportMissingPermission(", "private func openSource(",
+            "private func closeSource(", "private func closeSources(", "private func setSource(",
+            "private func sourceStopped(")))
+    for method in ("resetPrivacyPermissions", "prepareForTermination", "bindMainWindow"):
         settings_fixture = settings_fixture.replace("// INSERT: " + method,
             declaration(vm, "    func " + method + "("))
     for method in ("handleWindowClosed", "beginClosingResources"):

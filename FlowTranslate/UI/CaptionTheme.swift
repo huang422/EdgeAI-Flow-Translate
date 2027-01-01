@@ -11,10 +11,8 @@ enum CaptionTheme {
 
     enum Palette {
         // Window / surfaces
-        static let canvas        = Color(hex: 0x121214)
-        static let surface       = Color(hex: 0x1E1E21)
-        static let surfaceRaised = Color(hex: 0x26262A)
-        static let hairline      = Color.white.opacity(0.10)
+        static let canvas  = Color(hex: 0x121214)
+        static let surface = Color(hex: 0x1E1E21)
 
         // Text
         static let inkPrimary     = Color(hex: 0xF5F5F7)   // primary / English original
@@ -26,13 +24,12 @@ enum CaptionTheme {
         static let accentSystem = Color(hex: 0x0A84FF)   // system-audio source / primary action / toggle on
         static let mic          = Color(hex: 0x30D158)   // microphone source / listening
         static let stopRec      = Color(hex: 0xFF453A)   // Stop / recording red dot
-        /// Amber — the global hotkeys, and nothing else.
+        /// Amber — the global hotkeys.
         ///
         /// Every other accent already means something on these pages: blue is
         /// the system-audio source and the primary action, green is the
         /// microphone, red is Stop, violet is the privacy note. A hotkey card in
-        /// any of them reads as one more of that thing. Amber is unused, so it
-        /// belongs to the two shortcuts alone.
+        /// any of them reads as one more of that thing.
         static let hotkey       = Color(hex: 0xFFB340)
         static let pin          = Color(hex: 0xFF9F0A)   // pin / pause
         static let privacy      = Color(hex: 0x5E5CE6)   // privacy emphasis
@@ -50,8 +47,6 @@ enum CaptionTheme {
 
     enum Metric {
         static let scrimCorner: CGFloat = 16
-        static let windowCorner: CGFloat = 12
-        static let chipCorner: CGFloat = 8
 
         static let overlayMaxWidth: CGFloat = 600
         /// Horizontal scrim padding on either side of the caption text block.
@@ -90,7 +85,7 @@ enum CaptionTheme {
     /// shown while diarization is still working.
     @MainActor static let speakerSlotWidth: CGFloat = {
         let font = NSFont.systemFont(ofSize: speakerLabelSize, weight: .bold)
-        let candidates = SpeakerNamer.allNameHalves + ["系統音訊", "麥克風"]
+        let candidates = SpeakerNamer.allNameHalves + ["系統", "System", "麥克風", "Mic"]
         let widest = candidates.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
         return ceil(widest) + 2
     }()
@@ -113,8 +108,14 @@ struct CaptionSpeakerLabel: View {
     let name: String
     var reservesSpace = false
 
+    private var text: String {
+        let text = SpeakerName.wrapping(name)
+        // Two written lines are a little taller than one line with room for another.
+        return reservesSpace && !text.contains("\n") ? text + "\n " : text
+    }
+
     var body: some View {
-        Text(name.isEmpty && reservesSpace ? " \n " : SpeakerName.wrapping(name))
+        Text(text)
             .font(.system(size: CaptionTheme.speakerLabelSize, weight: .bold))
             .foregroundStyle(CaptionTheme.Palette.inkSecondary)
             .multilineTextAlignment(.leading)

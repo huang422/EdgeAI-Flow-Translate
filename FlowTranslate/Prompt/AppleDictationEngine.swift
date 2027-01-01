@@ -15,10 +15,9 @@ import os
 /// behind the captions would delete the diarized names from the transcript, the
 /// summary and every export. `DictationEngineChoice` documents that boundary.
 ///
-/// Everything after recognition is unchanged: the text goes to the same
-/// `DictationSession` callbacks that Nemotron's does, so the script guard, the
-/// spoken-noise cleaner, the whole-passage Qwen repair and the cursor insertion
-/// all run exactly as before. This class ends at the words.
+/// This class ends at the words: the text goes to the same `DictationSession`
+/// callbacks that Nemotron's does, so the script guard, the spoken-noise cleaner,
+/// the whole-passage Qwen repair and the cursor insertion are shared.
 ///
 /// **Offline once installed, like everything else here.** Recognition is
 /// on-device with no server path — the framework makes no network call to
@@ -34,6 +33,7 @@ final class AppleDictationEngine: DictationEngine {
     var onInterim: ((String) -> Void)?
     var onFinalized: ((String) -> Void)?
     var onDownloadProgress: ((Double) -> Void)?
+    var onFailure: (() -> Void)?
 
     /// `DictationTranscriber` results arrive with their own leading spacing, and
     /// Apple's own sample appends them with no separator. See the protocol.
@@ -42,7 +42,6 @@ final class AppleDictationEngine: DictationEngine {
     private var analyzer: SpeechAnalyzer?
     private var transcriber: DictationTranscriber?
     private var resultsTask: Task<Void, Never>?
-    private var reservedLocale: Locale?
 
     /// The format the analyzer asked for.
     ///
@@ -54,20 +53,11 @@ final class AppleDictationEngine: DictationEngine {
 
     /// Everything the audio thread touches, and nothing the audio thread does not.
     ///
-    /// **This is why words went missing.** `feed(_:)` is called by the router
-    /// straight from the capture callback — an audio thread — while this class is
-    /// `@MainActor`. So the continuation, the target format and the
-    /// `AVAudioConverter` were all being read *and written* from that thread
-    /// (`converter` is created lazily inside the conversion) at the same time the
-    /// MainActor could be running `prepare()` or `release()` on them. An
-    /// `AVAudioConverter` is a stateful resampler; two threads inside one is not
-    /// a degraded conversion but a corrupted one, and a converter swapped or
-    /// nilled mid-chunk simply loses the audio in it.
-    ///
-    /// The Nemotron path never had this: it feeds `NemotronStreamingService`,
-    /// which is built for audio-thread access and guards its state with a lock.
-    /// This engine was the odd one out, which is exactly the shape of "the Mac
-    /// model drops words and Nemotron does not".
+    /// `feed(_:)` is called by the router straight from the capture callback — an
+    /// audio thread — while this class is `@MainActor` and may be running
+    /// `prepare()` or `release()`. An `AVAudioConverter` is a stateful resampler:
+    /// two threads inside one corrupt the conversion, and a converter swapped or
+    /// nilled mid-chunk loses the audio in it.
     private let sink = AudioSink()
 
     private static let log = Logger(subsystem: "dev.flowtranslate.app", category: "prompt")
@@ -100,8 +90,7 @@ final class AppleDictationEngine: DictationEngine {
         var result: Set<String> = []
         for language in languages {
             // Through the same resolver the session uses, so the marker answers
-            // for the locale that will actually run — `auto` in particular, which
-            // resolves to a preferred language rather than to itself.
+            // for the locale that will actually run.
             guard let resolved = await resolvedLocale(for: language) else { continue }
             if installed.contains(resolved.identifier) { result.insert(language) }
         }
@@ -146,16 +135,10 @@ final class AppleDictationEngine: DictationEngine {
         try Task.checkCancellation()
 
         // Apple's own preset for this exact flow, rather than four option sets
-        // assembled by hand.
-        //
-        // They turn out to be the same thing — `progressiveLongDictation` is
-        // `punctuation` + `volatileResults` with no content hints, which is
-        // character for character what was written here before, and worth
-        // recording because it says the configuration was never the reason
-        // recognition disappointed. What the named preset buys is that it stays
-        // Apple's answer: `shortDictation` and `phrase` each carry a content hint
-        // this flow must not have (they are tuned for a few words), and if Apple
-        // revises what long progressive dictation should ask for, this follows.
+        // assembled by hand: `punctuation` + `volatileResults` with no content
+        // hints. `shortDictation` and `phrase` each carry a hint this flow must not
+        // have (they are tuned for a few words), and if Apple revises what long
+        // progressive dictation should ask for, this follows.
         //
         // "Progressive" is the half that makes the live line live: without
         // volatile results nothing is reported until a segment finalizes and the
@@ -165,20 +148,22 @@ final class AppleDictationEngine: DictationEngine {
             locale: locale, preset: .progressiveLongDictation
         )
 
-        // Reserve before installing: the reservation is what stops the system
-        // reclaiming the assets we are about to download. Failure is not fatal —
-        // it means the reservation slots are full, and the assets may well still
-        // be present — so it is logged rather than thrown.
+        // Never released: without a reservation macOS may delete the files and
+        // download them again. A refusal only means every slot is taken.
         do {
             try await AssetInventory.reserve(locale: locale)
-            reservedLocale = locale
         } catch {
             Self.log.info("locale reservation refused: \(error.localizedDescription, privacy: .public)")
         }
 
         try Task.checkCancellation()
-        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-            try await download(request)
+        do {
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                try await download(request)
+            }
+        } catch {
+            Self.log.error("speech files failed: \(error.localizedDescription, privacy: .public)")
+            throw DictationEngineError.downloadFailed
         }
         try Task.checkCancellation()
 
@@ -223,7 +208,9 @@ final class AppleDictationEngine: DictationEngine {
                     if result.isFinal { self.onFinalized?(text) } else { self.onInterim?(text) }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 Self.log.error("analyzer results ended: \(error.localizedDescription, privacy: .public)")
+                self?.onFailure?()
             }
         }
 
@@ -258,11 +245,8 @@ final class AppleDictationEngine: DictationEngine {
 
     func drain() async {
         guard let analyzer else { return }
-        // Awaited, not fired and forgotten. An earlier version started the
-        // finalize in a detached Task and let the session sleep a fixed 600 ms —
-        // and on macOS 26 this is the *default* engine, so any finalize slower
-        // than that window (a first-run asset load, a busy machine) had its
-        // result cancelled by `release()` with the user's only sentence in it.
+        // Awaited, not fired and forgotten: `release()` cancels a finalize that is
+        // still running, with the user's only sentence in it.
         //
         // Two things have to complete: the analyzer, and the loop reading its
         // results. The results sequence terminates when the analyzer finishes, so
@@ -285,10 +269,6 @@ final class AppleDictationEngine: DictationEngine {
         analyzer = nil
         transcriber = nil
         analyzerFormat = nil
-        if let reservedLocale {
-            Task { await AssetInventory.release(reservedLocale: reservedLocale) }
-            self.reservedLocale = nil
-        }
     }
 
     // MARK: - Assets
@@ -319,50 +299,13 @@ final class AppleDictationEngine: DictationEngine {
         onDownloadProgress?(1)
     }
 
-    // MARK: - Audio
+    // MARK: - Locale
 
-    /// Which locale to ask for.
-    ///
-    /// A named language is taken at its word. `"auto"` is the interesting case.
-    ///
-    /// **`DictationTranscriber` has no mixed mode.** It takes exactly one locale
-    /// for the whole session, so `auto` *cannot* mean what the picker's 混說 label
-    /// promises. Resolving it to `Locale.current` — the Mac's **interface**
-    /// language — is the trap: on a Mac localized to Traditional Chinese that pins
-    /// the recognizer to `zh-TW` whatever the user is saying, and nothing on
-    /// screen says so, because the setting is the default, the label says "Mixed",
-    /// and the resolved locale is never
-    /// surfaced anywhere.
-    ///
-    /// So `auto` now resolves through the languages the user has actually asked
-    /// macOS for, in their own order of preference, and takes the first one this
-    /// recognizer **already has installed**. An installed language is one the
-    /// user set up in System Settings → Keyboard → Dictation, which is a far
-    /// better statement of what they intend to dictate in than which language the
-    /// menus are drawn in. `Locale.current` remains the last resort.
-    ///
-    /// This still cannot recognize two languages at once. Where that matters,
-    /// Nemotron's multilingual weights genuinely can, and the engine picker is
-    /// how you get them.
+    /// The framework's own spelling of `language`, or nil when it has no recognizer
+    /// for it.
     static func resolvedLocale(for language: String) async -> Locale? {
-        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, trimmed != "auto" {
-            return await DictationTranscriber.supportedLocale(
-                equivalentTo: Locale(identifier: trimmed))
-        }
-
-        let installed = Set(await DictationTranscriber.installedLocales.map(\.identifier))
-        for preferred in Locale.preferredLanguages {
-            guard let supported = await DictationTranscriber.supportedLocale(
-                equivalentTo: Locale(identifier: preferred)),
-                  installed.contains(supported.identifier)
-            else { continue }
-            return supported
-        }
-        return await DictationTranscriber.supportedLocale(equivalentTo: Locale.current)
+        await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: language))
     }
-
-
 }
 
 // MARK: - Audio sink
@@ -374,8 +317,7 @@ final class AppleDictationEngine: DictationEngine {
 /// capture thread and everything here is also written from the MainActor when a
 /// session starts and ends. One lock covers all three, which is what makes
 /// "opened", "converting" and "closed" a single state rather than three that can
-/// disagree — the converter being created while another thread nils it was how
-/// audio went missing.
+/// disagree.
 ///
 /// `@unchecked Sendable` and hand-locked rather than an actor: `feed` must not
 /// suspend. It runs inside a Core Audio callback, where waiting on an actor hop

@@ -23,16 +23,37 @@ import Foundation
         #expect(back.diarizationEnabled == false)
     }
 
-    @Test func acousticContextExperimentDefaultsOff() {
-        #expect(CaptionSettings.default.keepAcousticContext == false)
+    /// The old key counted paragraphs and the new one counts sentences. Everyone sees three once.
+    @Test func threeCaptionsAreShownUntilTheUserChooses() throws {
+        #expect(CaptionSettings.default.overlayHistoryCount == 2)
+        var settings = try JSONDecoder().decode(CaptionSettings.self, from: Data(#"{"historyLineCount":1}"#.utf8))
+        #expect(settings.overlayHistoryCount == 2)
+        settings.overlayHistoryCount = 1
+        let back = try JSONDecoder().decode(CaptionSettings.self, from: JSONEncoder().encode(settings))
+        #expect(back.overlayHistoryCount == 1)
     }
 
-    @Test func roundTripPreservesAcousticContextSetting() throws {
+    @Test func rememberedSourcesRoundTrip() throws {
         var s = CaptionSettings.default
-        s.keepAcousticContext = true
+        s.captureSystemAudio = true
         let back = try JSONDecoder().decode(
             CaptionSettings.self, from: JSONEncoder().encode(s))
-        #expect(back.keepAcousticContext == true)
+        #expect(back.captureSystemAudio && !back.captureMicrophone)
+    }
+
+    /// Settings saved before sources were remembered.
+    @Test func settingsWithoutSourcesKeepEverythingElse() throws {
+        var s = CaptionSettings.default
+        s.overlayFontSize = 20
+        s.firstLanguage = "ja-JP"
+        var json = try #require(try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(s)) as? [String: Any])
+        json["captureMicrophone"] = nil
+        json["captureSystemAudio"] = nil
+        let back = try JSONDecoder().decode(
+            CaptionSettings.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(back == s)
+        #expect(!back.captureMicrophone && !back.captureSystemAudio)
     }
 
     @Test func secondCaptionCanBeDisabled() {
@@ -53,13 +74,9 @@ import Foundation
         #expect(SupportedASRLanguages.locale(for: "en-US") != nil)
     }
 
-    /// One Mandarin locale, because the model has one tag.
-    ///
-    /// This test used to assert the opposite, on the belief that Nemotron prompts
-    /// the two separately. Every shipped variant's `tokenizer.json` says
-    /// otherwise — `<zh-CN>` exists, `<zh-TW>` does not — and offering the second
-    /// left the language lock hunting for a missing tag, which is what produced
-    /// garbled captions.
+    /// One Mandarin locale, because the model has one tag: every shipped variant's
+    /// `tokenizer.json` has `<zh-CN>` and none has `<zh-TW>`. Locking the language to a
+    /// missing tag garbles the captions.
     @Test func onlyTheMandarinLocaleTheModelHasIsOffered() {
         #expect(SupportedASRLanguages.locale(for: "zh-CN") != nil)
         #expect(SupportedASRLanguages.locale(for: "zh-TW") == nil)
@@ -74,7 +91,6 @@ import Foundation
     }
 
     @Test func mandarinToEnglishAlwaysTranslates() {
-        #expect(CaptionSettings(firstLanguage: "zh-CN", secondLanguage: .english).needsTranslation)
         #expect(CaptionSettings(firstLanguage: "zh-CN", secondLanguage: .english).needsTranslation)
     }
 
@@ -141,7 +157,7 @@ import Foundation
     }
 
     @Test func transcriptCorrectionDefaultsOff() {
-        // It keeps the ~2.5 GB model resident for the whole meeting, so it has to
+        // It keeps the ~2.3 GB model resident for the whole meeting, so it has to
         // be something the user opts into knowingly.
         #expect(CaptionSettings.default.transcriptCorrectionEnabled == false)
     }
@@ -185,7 +201,7 @@ struct PromptSettingsMigrationTests {
         let legacy = #"""
         {"firstLanguage":"en-US","secondCaptionEnabled":true,"secondLanguage":"zh-Hant",
          "translationEngine":"system","clickThrough":false,"asrTier":"1120ms",
-         "diarizationEnabled":false,"keepAcousticContext":false,
+         "diarizationEnabled":false,"keepAcousticContext":true,
          "transcriptCorrectionEnabled":false,"systemInputGainDb":0,"micInputGainDb":0,
          "autoGainEnabled":false,"scenario":"video","primaryLineOnTop":"original",
          "historyLineCount":1,"interimStyle":"dimmedWithCaret","overlayOpacity":0.7,
@@ -229,7 +245,7 @@ struct PromptDefaultsTests {
 
     /// The reason that default is safe: an unsynced project writes the
     /// constraint out instead of emitting a symbol nothing defines, and that
-    /// costs less than the legend it used to fall back to.
+    /// costs less than a legend.
     @Test("an unsynced project degrades to full sentences, not to a legend")
     func unsyncedFallbackIsCheap() {
         #expect(SymbolCompressor.effectiveMode(
@@ -252,25 +268,11 @@ struct PromptDefaultsTests {
     }
 }
 
-/// The master switch and the hotkey are separate decisions.
-///
-/// They were one field, and the on-page checkbox labelled "⌃⌥Space hotkey" was
-/// bound to it — so unticking the hotkey hid the tab the checkbox was drawn on,
-/// switched the window back to captions, and took the tab picker with it. There
-/// was no way back except Settings.
-@Suite("Prompt enable vs hotkey")
-struct PromptEnableAndHotkeyTests {
+@Suite("Dictation hotkey setting")
+struct DictationHotkeySettingTests {
 
-    @Test("the hotkey is the only switch, and it defaults on")
-    func hotkeyIsTheOnlySwitch() {
-        var settings = CaptionSettings()
-        #expect(settings.promptHotkeyEnabled)
-        settings.promptHotkeyEnabled = false
-        #expect(!settings.promptHotkeyEnabled)
-    }
-
-    /// Settings written before the split must not silently turn the hotkey off.
-    @Test("settings without the new field keep the hotkey")
+    /// An older settings file must not silently turn the hotkey off.
+    @Test("settings without the field keep the hotkey")
     func legacySettingsKeepTheHotkey() throws {
         // Includes the removed master switch: a settings file written before
         // the field was dropped must still decode, ignoring what no longer
@@ -281,7 +283,7 @@ struct PromptEnableAndHotkeyTests {
         #expect(decoded.firstLanguage == "en-US")
     }
 
-    @Test("enable and hotkey round-trip independently")
+    @Test("the hotkey setting survives a round trip")
     func roundTrip() throws {
         var settings = CaptionSettings()
         settings.promptHotkeyEnabled = false
@@ -311,7 +313,8 @@ struct DictationLanguageTests {
         let decoded = try JSONDecoder().decode(CaptionSettings.self, from: Data(legacy.utf8))
         #expect(decoded.promptDictationLanguage.isEmpty)
         // The stored value is preserved, but resolution no longer follows captions.
-        #expect(PromptDictationResolution.language(for: decoded) == "auto")
+        #expect(ResolvedDictationEngine.nemotron.recognizerLanguage(
+            stored: decoded.promptDictationLanguage) == "auto")
     }
 
     @Test("an explicit choice is used as given")
@@ -319,7 +322,8 @@ struct DictationLanguageTests {
         var settings = CaptionSettings()
         settings.firstLanguage = "en-US"
         settings.promptDictationLanguage = "zh-TW"
-        #expect(PromptDictationResolution.language(for: settings) == "zh-TW")
+        #expect(ResolvedDictationEngine.appleSpeech.recognizerLanguage(
+            stored: settings.promptDictationLanguage, preferredLanguages: ["en-US"]) == "zh-TW")
     }
 
     /// Both engines now store the language the user picked, and the Nemotron
@@ -340,16 +344,6 @@ struct DictationLanguageTests {
             let decoded = try JSONDecoder().decode(CaptionSettings.self, from: Data(json.utf8))
             #expect(decoded.promptDictationLanguage == code)
         }
-    }
-}
-
-/// Mirror of the app-target `PromptDictation` resolution, so the rule can be
-/// tested without the app target.
-enum PromptDictationResolution {
-    static func language(for settings: CaptionSettings) -> String {
-        let configured = settings.promptDictationLanguage
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return configured.isEmpty ? "auto" : configured
     }
 }
 
@@ -443,18 +437,8 @@ struct SettingsResetTests {
     }
 }
 
-/// `zh-TW` was a selectable recognition language until the model's own
-/// `tokenizer.json` was checked: every shipped variant has `<zh-CN>` and none has
-/// `<zh-TW>`, so the language lock searched for a tag that does not exist and the
-/// decoder produced garbage.
+/// The model has no `<zh-TW>` tag, and older settings can still hold that locale.
 @Suite struct MandarinRecognitionLocaleTests {
-
-    @Test func onlyTheTagTheModelHasIsOffered() {
-        let codes = (SupportedASRLanguages.transcriptionReady
-            + SupportedASRLanguages.broadCoverage).map(\.code)
-        #expect(codes.contains("zh-CN"))
-        #expect(!codes.contains("zh-TW"))
-    }
 
     @Test func aStoredSelectionIsMigrated() {
         let json = Data(#"{"firstLanguage":"zh-TW"}"#.utf8)

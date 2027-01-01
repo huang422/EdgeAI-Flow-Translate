@@ -1,9 +1,8 @@
 import XCTest
 @testable import FlowTranslateCore
 
-/// The picker used to offer "原句不動" and "改寫成完整規則" as separate modes.
-/// They rendered the same bytes for every prompt the app could show, so switching
-/// between them looked like a broken control. These pin the merged behaviour.
+/// "Keep my wording" covers both the user's own sentence and a symbol the model
+/// emitted, which has to be written out in full.
 final class SymbolModeMergeTests: XCTestCase {
 
     private func render(_ ir: PromptIR, _ mode: PromptSymbolMode) -> PromptArtifact {

@@ -2,9 +2,8 @@ import Foundation
 
 /// What the *system audio* actually is, chosen by the user in Settings. Produced
 /// content (videos, courses) is edited speech: pauses are short and sit at
-/// sentence boundaries, so captions can split quickly. Live human speech
-/// (meetings) contains long mid-sentence "thinking" pauses, so splitting needs a
-/// longer silence before finalizing or sentences get chopped in half.
+/// sentence boundaries. Live human speech (meetings) contains long mid-sentence
+/// "thinking" pauses, so it takes a longer silence to call an utterance finished.
 public enum CaptureScenario: String, Codable, Sendable, CaseIterable, Identifiable {
     /// System audio is produced/edited content (YouTube, courses, films).
     case video
@@ -28,20 +27,17 @@ public struct SegmentationTuning: Sendable, Equatable {
     public let minSilence: TimeInterval
     /// Minimum voiced time before an utterance may finalize (drops blips/coughs).
     public let minSpeech: TimeInterval
-    /// Hard cap so a non-stop talker still flushes to ASR/translation.
-    public let maxSpeech: TimeInterval
 
-    public init(minSilence: TimeInterval, minSpeech: TimeInterval, maxSpeech: TimeInterval) {
+    public init(minSilence: TimeInterval, minSpeech: TimeInterval) {
         self.minSilence = minSilence
         self.minSpeech = minSpeech
-        self.maxSpeech = maxSpeech
     }
 
     /// Allow natural clause pauses in produced audio without holding live text.
-    public static let video = SegmentationTuning(minSilence: 0.70, minSpeech: 0.30, maxSpeech: 12)
+    public static let video = SegmentationTuning(minSilence: 0.70, minSpeech: 0.30)
     /// Live speech: tolerate mid-sentence thinking pauses; drop short backchannels
-    /// ("mm-hm") via the longer minSpeech; allow longer turns before force-flush.
-    public static let meeting = SegmentationTuning(minSilence: 0.80, minSpeech: 0.40, maxSpeech: 16)
+    /// ("mm-hm") via the longer minSpeech.
+    public static let meeting = SegmentationTuning(minSilence: 0.80, minSpeech: 0.40)
 
     public static func forScenario(_ scenario: CaptureScenario) -> SegmentationTuning {
         switch scenario {
@@ -73,8 +69,7 @@ public struct SegmentationTuning: Sendable, Equatable {
 ///   *under*-segmentation — everyone collapsing into two or three speakers. A
 ///   tight threshold is right.
 ///
-/// Those are opposite corrections, which is why a single default produced both
-/// of the complaints this exists to answer.
+/// Those are opposite corrections, so no single default serves both.
 public enum DiarizationSensitivity: String, Codable, Sendable, CaseIterable, Identifiable {
     /// Fewest speakers. Merges readily — pick it when a two-person conversation
     /// is being reported as four.
@@ -98,11 +93,11 @@ public enum DiarizationSensitivity: String, Codable, Sendable, CaseIterable, Ide
     public var explanation: String {
         switch self {
         case .merge:
-            return "同一個人被拆成好幾個講者時選這個。兩人對談用這個通常最準。"
+            return "同一人出現好幾個名字時選這個，適合兩人對談。\nWhen one person gets several names, as in a talk between two."
         case .balanced:
-            return "多數會議的預設值。"
+            return "適合多數會議。\nRight for most meetings."
         case .split:
-            return "人數多卻被合併成兩三個講者時選這個。五人以上的線上會議用這個較準。"
+            return "好幾個人共用一個名字時選這個，適合五人以上。\nWhen several people share one name, as in a call with five or more."
         }
     }
 
@@ -110,10 +105,7 @@ public enum DiarizationSensitivity: String, Codable, Sendable, CaseIterable, Ide
     ///
     /// FluidAudio derives the speaker-assignment threshold as `× 1.2` and the
     /// embedding-update threshold as `× 0.8`, so `balanced` lands on 0.66 / 0.44
-    /// — the values `SpeakerManager` documents as its own defaults. The previous
-    /// setting of 0.7 produced 0.84, a *29% looser* assignment threshold than the
-    /// library recommends, which is what let five distinct voices collapse into
-    /// two or three.
+    /// — the values `SpeakerManager` documents as its own defaults.
     public var clusteringThreshold: Float {
         switch self {
         case .merge: return 0.68

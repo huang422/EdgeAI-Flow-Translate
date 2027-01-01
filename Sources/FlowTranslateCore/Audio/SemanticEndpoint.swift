@@ -3,12 +3,12 @@ import Foundation
 /// Heuristic "the sentence isn't finished" detector for live partial text.
 ///
 /// Streaming VAD endpoints fire on ACOUSTIC silence, but people pause mid-
-/// sentence after connectives ("so", "because", "然後…") while thinking. Cutting
-/// there splits one thought into two caption lines and degrades translation
-/// input. Modern streaming APIs pair acoustic endpointers with a semantic
+/// sentence after connectives ("so", "because", "然後…") while thinking. Ending the
+/// utterance there cuts the sentence in two and makes the recognizer forget what it
+/// just heard. Modern streaming APIs pair acoustic endpointers with a semantic
 /// signal for exactly this reason; this is the display-side, dependency-free
 /// version: when the partial ends in a word that almost never ends a sentence,
-/// the endpointer defers ONE extra silence window (bounded by maxSpeech).
+/// the endpointer defers ONE extra silence window.
 ///
 /// Deliberately conservative: only unambiguous danglers are listed — a false
 /// "incomplete" costs one silence window of latency, a false "complete" splits

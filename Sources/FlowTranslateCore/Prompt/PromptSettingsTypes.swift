@@ -49,16 +49,15 @@ public enum PromptOutputLanguage: String, Codable, Sendable, CaseIterable, Ident
     public func resolved(for input: String) -> PromptOutputLanguage { self }
 }
 
-/// How rulebook symbols (`NO_DEPS`) appear in the compiled prompt.
+/// How rulebook constraints appear in the compiled prompt.
 ///
 /// The whole risk of symbolic compression is a prompt that references a symbol
 /// the target project never defined — Claude can only guess at that. These
-/// modes trade compression against that risk, and the default is the safe one.
-/// How rulebook constraints appear in the compiled prompt.
+/// modes trade compression against that risk.
 ///
 /// Three modes, in increasing order of how much the rulebook is trusted to speak
 /// for you — and, apart from the legend, decreasing token cost. Measured on one
-/// two-constraint prompt: 55 / 83 / 24 tokens.
+/// two-constraint prompt: 41 / 87 / 29 tokens.
 ///
 /// Three and not four: an `expandInline` mode ("改寫成完整規則") between `off` and
 /// the symbol modes renders the **same bytes** as `off` for every prompt this app
@@ -72,7 +71,7 @@ public enum PromptSymbolMode: String, Codable, Sendable, CaseIterable, Identifia
     /// ships an identifier its reader cannot resolve.
     case off
     /// Symbols, with a definition list appended so a reader who has never seen
-    /// the rulebook can still resolve them. Costs the most of the four on a
+    /// the rulebook can still resolve them. Costs the most of the three on a
     /// single prompt; pays off only if the same symbols recur.
     case symbolsWithLegend
     /// Bare symbols. The cheapest, and honest only once the rulebook is on disk
@@ -117,20 +116,15 @@ public enum PromptSymbolMode: String, Codable, Sendable, CaseIterable, Identifia
         }
     }
 
-    public var shortName: String { displayName }
-
     /// One line saying what you get and what it costs.
     public var explanation: String {
         switch self {
         case .off:
-            return "Your own sentences, spelled out in full. Needs nothing in the project, and "
-                + "reads the same to an agent that has never heard of the rulebook."
+            return "照你的句子寫出，專案不需要任何檔案。\nYour own sentences. Needs nothing in the project."
         case .symbolsWithLegend:
-            return "Constraints become NO_DEPS, with a definition list appended. Readable by "
-                + "anyone, but the most expensive of the four on a single prompt."
+            return "約束寫成 NO_DEPS 這類符號，後面附對照表；最長。\nSymbols such as NO_DEPS plus their definitions. The longest."
         case .symbolsAssumeRulebook:
-            return "Just NO_DEPS — the project's rules file supplies the definition. Cheapest; "
-                + "needs the rulebook synced first."
+            return "只寫符號，定義在專案的規則檔，要先同步；最短。\nSymbols only, defined by the synced rules file. The shortest."
         }
     }
 
@@ -185,12 +179,11 @@ public enum PromptQuickInsertMode: String, Codable, Sendable, CaseIterable, Iden
     public var explanation: String {
         switch self {
         case .compiledPrompt:
-            return "編譯成給編碼代理的完整 prompt（標籤、約束、檔案路徑）。含整理，所以最慢。"
+            return "整理後編譯成給編碼代理的提示詞，最慢。\nTidies, then compiles a prompt for a coding agent. The slowest."
         case .tidiedTranscript:
-            return "你講的句子，修好錯字、同音字、標點與斷句，說錯改口的部分只留改正後的版本。"
-                + "不會增加任何內容，也不會重新編排。適合訊息、commit、筆記。"
+            return "修正錯字、標點與改口，不增加內容。\nFixes mis-hearings, punctuation and self-corrections. Adds nothing."
         case .rawTranscript:
-            return "辨識到什麼就插入什麼，一個字都不改。最快，也是用來對照 Tidied 改了什麼的依據。"
+            return "聽到什麼就插入什麼，最快。\nExactly what was heard. The fastest."
         }
     }
 
@@ -217,11 +210,11 @@ public enum PromptQuickInsertMode: String, Codable, Sendable, CaseIterable, Iden
 /// | `risks` | 10 | the model, inferred |
 /// | `tools` | 7 | the model, inferred |
 ///
-/// `out_of_scope` is gated by *content*, not by section: `PromptIR.visible(at:)`
-/// drops only `PromptOptimizer.defaultScopeExclusion`, the line the linter writes
-/// when the request named no boundary. A user who says "不要動到 public API" and
-/// gets a prompt without it has been failed in the one way a prompt compiler
-/// cannot afford.
+/// `out_of_scope` prints only at `full`, but at `compact` `PromptIR.visible` moves
+/// the boundaries the request stated into `constraints`, so only
+/// `PromptOptimizer.defaultScopeExclusion` is dropped. A user who says "不要動到
+/// public API" and gets a prompt without it has been failed in the one way a
+/// prompt compiler cannot afford.
 ///
 /// `files` stays at both levels because its paths are verified against the
 /// request text, and dropping them is how an agent ends up guessing where the
@@ -242,23 +235,20 @@ public enum PromptDetailLevel: String, Codable, Sendable, CaseIterable, Identifi
         }
     }
 
-    /// One short English line. The tag list beside it in the UI says the rest,
-    /// and says it in the vocabulary the output actually uses.
+    /// The tag list beside it in the UI says the rest, in the vocabulary the output uses.
     public var explanation: String {
         switch self {
-        case .compact: return "What you asked for. Drops out_of_scope, risks and tools."
-        case .full: return "Everything, including the review boundary, risks and tools."
+        case .compact:
+            return "只寫你說過的內容，你說的限制放在 constraints。\nWhat you asked for. Your own limits go under constraints."
+        case .full:
+            return "加上範圍、風險與工具建議。\nAlso the scope boundary, risks and tools."
         }
     }
 
     /// Whether a section survives at this level.
     ///
-    /// **The one place the two levels differ**, and deliberately the only one: a
-    /// second content filter inside `PromptIR.visible(at:)` would be two rules for
-    /// one question, and the levels have to stay tellable apart.
-    ///
-    /// Three sections are `full`-only, and they are exactly the three the
-    /// compiler produces rather than the user:
+    /// **The one place the two levels differ**: the levels have to stay tellable
+    /// apart. Three sections are `full`-only:
     ///
     /// | Section | Tag | Why it is `full`-only |
     /// |---|---|---|
@@ -266,13 +256,8 @@ public enum PromptDetailLevel: String, Codable, Sendable, CaseIterable, Identifi
     /// | `failureCases` | `risks` | inferred by the model, nobody asked for it |
     /// | `tools` | `tools` | inferred by the model |
     ///
-    /// Everything else comes from the request and prints at both.
-    ///
-    /// Note the trade this makes: a boundary the user *did* state out loud —
-    /// "不要動到 public API" — is compiled into `scopeExclusions` and therefore
-    /// only appears at `full`. `constraints` is where a stated requirement
-    /// belongs and is never gated, so the way to keep such a line at `compact` is
-    /// to phrase it as a constraint.
+    /// Everything else comes from the request and prints at both, and so does a
+    /// boundary the user stated out loud: see `PromptIR.visible`.
     public func includes(_ section: PromptSectionKind) -> Bool {
         switch section {
         case .task, .question, .answerFirst, .context, .deliverables,

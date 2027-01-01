@@ -555,7 +555,7 @@ public enum PromptStdlib {
     // counter-intuitive ones land anywhere from 10% to 100% — and that no
     // encoding format changes this. Most rules in this category ask the agent to
     // *not* do the helpful-seeming thing, so they are marked `counterIntuitive`
-    // and carry their reason into the prompt. That is the only lever the
+    // and carry their reason into the rules file. That is the only lever the
     // evidence supports.
 
     static let workflow: [PromptRule] = [

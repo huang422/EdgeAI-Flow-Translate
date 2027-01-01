@@ -4,55 +4,26 @@ import Foundation
 import FlowTranslateCore
 import os
 
-/// Resolves which locale a dictation session should run in.
-///
-/// Following the meeting language is the default because it costs nothing:
-/// the variant is already downloaded and already resident. `"auto"` handles
-/// code-switching, but it selects the multilingual ship — free when the meeting
-/// language is already non-Latin, an extra ~600 MB variant and a model reload
-/// when it is English.
+/// The recognizer tier and locale dictation runs in, for both entry points.
 enum PromptDictation {
     /// The recognizer tier dictation runs at, regardless of the caption setting.
     ///
-    /// FluidAudio's benchmark: 560 ms → 2.28% WER at 42.1× RTFx, 1120 ms → 2.28%
-    /// at 65.0×, 2240 ms → 2.46% at 93.6×, noting "WER is neutral across tiers
-    /// (within n=100 noise)". 1120 ms ties the best WER at 1.5× the throughput,
-    /// and its encoder graph is cheaper to compile onto the ANE than 2240 ms's —
-    /// that first-load compile is the wait the user feels. Chunk latency is what
-    /// dictation can ignore, nothing being displayed until you stop.
+    /// It runs on the CPU, so nothing has to compile for the Neural Engine first: ready in
+    /// about 0.2 s, or 2.7 s on the first start after a macOS update. The later text does not
+    /// matter, because nothing is inserted until you stop.
     ///
-    /// Both entry points must agree on this value, or the tab and the hotkey load
-    /// two different ~600 MB variants and switching costs a reload every time.
-    ///
-    /// Source: FluidAudio `Documentation/Benchmarks.md`.
+    /// Both entry points must agree on this value, or the tab and the hotkey load two
+    /// different model files and switching costs a reload every time.
     static let tier = "1120ms"
 
     /// The recognizer locale for dictation, for whichever engine will run.
-    ///
-    /// An empty value is a setting saved before "follow the captions language"
-    /// was removed; it maps to `auto`, so an upgrade does not silently make
-    /// dictation follow something the app no longer offers.
     @MainActor
     static func language(for settings: CaptionSettings) -> String {
         language(for: settings, engine: DictationEngineFactory.resolved(settings))
     }
 
-    /// The recognizer locale, for a named engine.
-    ///
-    /// The one place the stored language and the *model tag* may differ. The
-    /// picker stores `zh-TW` for both engines; the rewrite below is **Nemotron's**
-    /// alone, because no shipped Nemotron variant carries that tag — the language
-    /// lock would search for it, fail, and the decoder would produce garbage. So
-    /// recognition runs under `zh-CN` and `TraditionalChineseGuard` produces the
-    /// Traditional output afterwards. macOS's recognizer has a real `zh-TW`, and
-    /// applying the workaround there would ask for Simplified from an engine about
-    /// to give us Traditional.
     static func language(for settings: CaptionSettings, engine: ResolvedDictationEngine) -> String {
-        let configured = settings.promptDictationLanguage
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !configured.isEmpty else { return "auto" }
-        guard engine == .nemotron else { return configured }
-        return configured == "zh-TW" ? "zh-CN" : configured
+        engine.recognizerLanguage(stored: settings.promptDictationLanguage)
     }
 }
 
@@ -65,34 +36,7 @@ enum PromptDictation {
 @MainActor
 final class QuickDictationController: ObservableObject {
 
-    enum Phase: Equatable {
-        case idle
-        /// Fetching the recognizer's weights — only ever on a fresh install, and
-        /// only the first time. Separate from `warming` because it is minutes
-        /// rather than seconds and it has a number worth showing.
-        case downloading(fraction: Double)
-        case warming
-        case listening
-        /// Loading (or downloading) the language model the chosen mode needs.
-        case preparingModel
-        /// Input closed, waiting for the sentence still being decoded.
-        ///
-        /// Short — 600 ms — but its own phase rather than borrowing `listening` or
-        /// `tidying`: `toggle()` decides what a second key press does from the
-        /// phase, and either of those would make it do the wrong thing.
-        case finishing
-        /// Repairing the transcript before it reaches the compiler.
-        ///
-        /// A fraction rather than a sentence counter: the repair is one generation
-        /// over the whole passage, so how much output has been produced is the
-        /// only progress signal there is.
-        case tidying(fraction: Double)
-        case compiling(tokens: Int)
-        case inserting
-        case failed(String)
-    }
-
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: DictationPhase = .idle
     @Published private(set) var transcript: String = ""
     @Published private(set) var interim: String = ""
 
@@ -104,16 +48,24 @@ final class QuickDictationController: ObservableObject {
         TranscriptTidier(repairer: repairer, prepareModel: preparingModelOnHUD)
     }
 
-    /// `prepareModel`, with the wait shown on the panel rather than on the main
-    /// window's status line — ⌃⌥Space is pressed from another application, so that
-    /// line is by definition off screen. On a first run this wait is a 2.3 GB
-    /// download.
-    private var preparingModelOnHUD: (@MainActor () async -> String?)? {
-        guard let prepareModel else { return nil }
-        return { [weak self] in
-            self?.set(.preparingModel)
-            return await prepareModel()
+    /// `prepareModel`, with a real wait shown on the panel: the main window's status
+    /// line is off screen while another app is in front.
+    private func preparingModelOnHUD() async -> String? {
+        guard !qwenHost.isLoaded else { return await prepareModel() }
+        let waiting = phase
+        set(.preparingModel(download: modelDownload()))
+        // Asked for, because the download may have been started from another page.
+        let progress = Task { [weak self] in
+            while (try? await Task.sleep(for: .milliseconds(300))) != nil {
+                guard let self, case let .preparingModel(shown) = self.phase else { return }
+                let download = self.modelDownload()
+                if download != shown { self.set(.preparingModel(download: download)) }
+            }
         }
+        let failure = await prepareModel()
+        progress.cancel()
+        if case .preparingModel = phase { set(waiting) }
+        return failure
     }
     private let qwenHost: QwenModelHost
     private let cleaner = SpokenNoiseCleaner()
@@ -130,7 +82,9 @@ final class QuickDictationController: ObservableObject {
     private let didChangeInsertMode: @MainActor (PromptQuickInsertMode) -> Void
     /// Loads the shared model through the owner, inheriting its failure budget,
     /// its single load task and its wait on the at-Start prefetch.
-    private let prepareModel: (@MainActor () async -> String?)?
+    private let prepareModel: @MainActor () async -> String?
+    /// How much of the model's files is on disk, while they are being fetched.
+    private let modelDownload: @MainActor () -> Double?
     private var work: Task<Void, Never>?
 
     private static let log = Logger(subsystem: "dev.flowtranslate.app", category: "prompt")
@@ -145,10 +99,14 @@ final class QuickDictationController: ObservableObject {
         didFinishWork: @escaping @MainActor () -> Void = {},
         didMoveHUD: @escaping @MainActor (CGPoint) -> Void = { _ in },
         didChangeInsertMode: @escaping @MainActor (PromptQuickInsertMode) -> Void = { _ in },
-        prepareModel: (@MainActor () async -> String?)? = nil
+        prepareModel: @escaping @MainActor () async -> String?,
+        modelDownload: @escaping @MainActor () -> Double?
     ) {
         self.prepareModel = prepareModel
-        self.dictation = DictationSession(router: router) { [settings] in
+        self.modelDownload = modelDownload
+        self.dictation = DictationSession(
+            router: router, ensureMicrophone: { await Permissions.ensureMicrophone() }
+        ) { [settings] in
             DictationEngineFactory.make(
                 for: settings(), asr: asr, tier: PromptDictation.tier
             )
@@ -178,9 +136,9 @@ final class QuickDictationController: ObservableObject {
         dictation.onDownloadProgress = { [weak self] fraction in
             guard let self, self.phase == .warming || self.isDownloading else { return }
             // **A finished download is not a finished preparation.** The fraction
-            // reaches 1 when the files are on disk; what follows on a fresh variant
-            // is the CoreML load and the ANE compile, which report no progress at
-            // all. `.warming` says "loading" where a frozen 100% says nothing.
+            // reaches 1 when the files are on disk; the Core ML load that follows
+            // reports no progress at all. `.warming` says "loading" where a frozen
+            // 100% says nothing.
             if fraction >= 1 {
                 self.set(.warming)
             } else {
@@ -189,6 +147,7 @@ final class QuickDictationController: ObservableObject {
         }
         dictation.onInterim = { [weak self] text in self?.setInterim(text) }
         dictation.onFinalized = { [weak self] text in self?.appendFinalized(text) }
+        dictation.onFailure = { [weak self] cause in self?.listeningEnded(by: cause) }
         dictation.onStateChange = { [weak self] state in
             guard let self else { return }
             switch state {
@@ -220,108 +179,71 @@ final class QuickDictationController: ObservableObject {
         }
     }
 
-    /// Whether this session actually reached the shared Qwen host.
-    ///
-    /// `dismiss()` arms the release timer from it. Keyed on the work having
-    /// happened rather than on the phase: a blocked or offline start also leaves a
-    /// non-idle phase, and would schedule a release for a model nobody loaded.
-    private var didTouchSharedModels = false
+    /// Whether the shared model may be resident because of this controller, so its
+    /// release still has to be scheduled. Kept until `dismiss()` does that.
+    private var owesModelRelease = false
 
     private var isDownloading: Bool {
         if case .downloading = phase { return true }
         return false
     }
 
-    /// The last un-finalized text, kept across the finish so it cannot be lost.
-    private var lastInterim = ""
+    /// The last un-finalized text once the microphone is closed, in case the drain
+    /// never finalizes it.
+    private var carriedInterim = ""
+    /// The transcript's length at that moment; growth means the drain did.
+    private var lengthBeforeDrain = 0
 
-    /// Hotkey entry point. Starts a session, finishes the running one, or — while
-    /// there is nothing yet to finish — abandons it.
-    ///
-    /// **Finishing requires an open microphone.** `finish()` commits — it awaits
-    /// the start task, the drain, the repair and the insertion — so pressed
-    /// before the recognizer is up it awaits a model *download* and the key looks
-    /// inert for minutes, with nothing captured to commit anyway.
-    ///
-    /// `.warming` is therefore asked of the *session*, not the phase: the panel
-    /// stays on "載入模型" until the first result arrives, so a short dictation
-    /// ended before its first interim is still `.warming` with its only sentence
-    /// in the decoder. That one has to drain.
+    /// Everything heard so far.
+    private var heard: String {
+        DictationTranscriptAssembler.assemble(
+            transcript: transcript, carriedInterim: carriedInterim,
+            drainProducedText: transcript.count > lengthBeforeDrain,
+            segmentsCarryOwnSpacing: dictation.segmentsCarryOwnSpacing)
+    }
+
+    /// ⌃⌥Space. `DictationPhase.press` decides what it does.
     func toggle() {
         Self.log.info("hotkey toggle: phase=\(String(describing: self.phase), privacy: .public)")
-        switch phase {
-        case .idle, .failed:
-            start()
-        case .listening:
-            finish()
-        case .warming:
-            if dictation.state == .listening { finish() } else { cancel() }
-        case .downloading, .preparingModel:
-            cancel()
-        case .finishing:
-            // A second press on a finish that has not landed abandons it. Without
-            // this, a drain that never returns leaves the panel up with the hotkey
-            // doing nothing.
-            cancel()
-        case .tidying, .compiling, .inserting:
-            break   // model work or a paste in flight; ⎋ still cancels
+        switch phase.press {
+        case .start: start()
+        case .finish: finish()
+        case .cancel: cancel()
+        case .ignore: break
         }
     }
 
     // MARK: - Lifecycle
 
-    /// Abandon the session and keep nothing. Reached from ⎋ and from the panel's
-    /// ✕; ⌃⌥Space is a toggle and commits instead.
-    ///
-    /// Works from every phase, including the ones `toggle()` ignores as "already
-    /// committed" — cancelling is the one thing that should still be possible
-    /// after committing, and a `Prompt` compile is tens of seconds of GPU work for
-    /// a result the user may already have decided against.
+    /// ⎋ and the panel's ✕. Nothing is inserted; `DictationPhase.escape` decides
+    /// whether the words are kept on the clipboard.
     func cancel() {
-        guard phase != .idle else { return }
+        let escape = phase.escape
+        switch escape {
+        case .ignore: return
+        case .closeNote: dismiss(); return
+        case .discard, .keepWords: break
+        }
         Self.log.info("cancelled at phase=\(String(describing: self.phase), privacy: .public)")
-        // Microphone off in this turn — the recording indicator going out is how
-        // the user knows ⎋ registered, and it must not wait on the drain.
         silenceWatchdog?.cancel()
-        dictation.closeInput()
-        // Whether anything is running that `dismiss()`ing early could get wrong.
-        // Read before the phase is overwritten.
-        let touchedSharedModels = didTouchSharedModels
-        set(.finishing)
-        // Chain onto the in-flight task rather than dropping it, as `finish()`
-        // does. Reporting idle while a compile is still decoding lets a Summary
-        // pressed straight afterwards `unload()` the Qwen container out from under
-        // it — the `GPU.clearCache()` crash this whole file is arranged to prevent.
-        let pending = work
+        let ending = work
+        let waits = phase.holdsLanguageModel
+        ending?.cancel()
+        dictation.stop()
+        set(.cancelling)
         work = Task { [weak self] in
-            pending?.cancel()
-            if touchedSharedModels {
-                // Unbounded: a live MLX generation is being awaited, and returning
-                // early is exactly the crash above.
-                await pending?.value
-            } else {
-                // Bounded: nothing has reached the GPU, and the task may be parked
-                // inside a model download that does not honour cancellation.
-                await Deadline.run(Self.cancelDrainLimit) { await pending?.value }
-            }
+            if waits { await ending?.value }
             guard let self else { return }
-            self.dictation.stop()
-            // Said before the panel vanishes: one that just disappears is
-            // indistinguishable from a crash, and the text is genuinely gone.
-            self.flashFailure("已取消 Cancelled", seconds: 1.2)
+            if escape == .keepWords, !self.heard.isEmpty {
+                self.rescue(self.heard, reason: "已取消 Cancelled")
+            } else {
+                self.flashFailure("已取消 Cancelled", seconds: 1.2)
+            }
         }
     }
 
-    /// Longest a cancel waits for a not-yet-model-touching task to unwind.
-    ///
-    /// Generous enough for an ordinary `prepare` to notice cancellation and
-    /// return, short enough that a wedged one is still an interruption rather
-    /// than a hang.
-    private static let cancelDrainLimit: Duration = .seconds(2)
-
     private func start() {
-        transcript = ""
-        interim = ""
+        clearText()
         interimCount = 0
         installCancelKeys()
         // Show the panel BEFORE anything can fail: `flashFailure` only writes into
@@ -350,6 +272,7 @@ final class QuickDictationController: ObservableObject {
             // pipeline that could never have produced anything.
             if self.settingsProvider().promptQuickInsertMode.needsLanguageModel,
                !self.qwenHost.isComplete, await !NetworkCheck.isOnline() {
+                guard !Task.isCancelled else { return }
                 self.flashFailure("模型尚未下載且離線 Model not downloaded, offline")
                 return
             }
@@ -357,29 +280,30 @@ final class QuickDictationController: ObservableObject {
                 let language = PromptDictation.language(for: self.settingsProvider())
                 Self.log.info("session start: language=\(language, privacy: .public)")
                 try await self.dictation.start(language: language)
-                // Read once the engine exists, so the joins below match how this
-                // recognizer segments.
-                self.segmentsCarryOwnSpacing =
-                    self.dictation.segmentsCarryTheirOwnSpacing ?? false
                 Self.log.notice("""
-                    session listening, ownSpacing=\(self.segmentsCarryOwnSpacing, privacy: .public)
+                    session listening, ownSpacing=\(self.dictation.segmentsCarryOwnSpacing, privacy: .public)
                     """)
                 self.watchForSilentCapture()
+                self.preloadModel()
             } catch is CancellationError {
+                // Whoever cancelled has already said so on the panel.
                 Self.log.info("session start cancelled")
+            } catch DictationSession.StartError.microphoneDenied {
+                self.flashFailure(
+                    "需要麥克風權限 Microphone permission required", seconds: 8, offering: .microphone)
             } catch {
-                // A cancel that reached the engine surfaces here as whatever that
-                // engine throws on unwind, and `cancel()` has already said "已取消".
-                // Reporting it again would replace that with a raw framework
-                // message and re-arm the timer on a panel already going away.
-                guard !Task.isCancelled else {
-                    Self.log.info("session start cancelled during load")
-                    return
-                }
-                Self.log.error("session start failed: \(error.localizedDescription, privacy: .public)")
-                self.flashFailure(error.localizedDescription)
+                self.flashFailure(error.localizedDescription, seconds: 4)
             }
         }
+    }
+
+    /// Load the language model while the user is still speaking. Not part of `work`,
+    /// so finishing or cancelling never waits for it.
+    private func preloadModel() {
+        guard settingsProvider().promptQuickInsertMode.needsLanguageModel,
+              qwenHost.isComplete, !qwenHost.isLoaded else { return }
+        owesModelRelease = true
+        Task { _ = await prepareModel() }
     }
 
     /// Say so when a capture that started cleanly is delivering no audio.
@@ -396,14 +320,12 @@ final class QuickDictationController: ObservableObject {
         silenceWatchdog = Task { [weak self] in
             try? await Task.sleep(for: DictationSession.silentStartGrace)
             guard let self, !Task.isCancelled,
-                  !self.dictation.isReceivingAudio,
-                  self.phase == .warming || self.phase == .listening
+                  !self.dictation.isReceivingAudio, self.phase == .listening
             else { return }
             Self.log.notice("no audio after \(DictationSession.silentStartGrace, privacy: .public)")
             self.hud.update(
                 phase: self.phase,
-                text: "沒有收到麥克風聲音 No audio from the microphone — "
-                    + "check the input device in System Settings → Sound",
+                text: "沒有收到麥克風聲音，請檢查輸入裝置 No sound from the microphone. Check the input device.",
                 live: ""
             )
         }
@@ -412,66 +334,40 @@ final class QuickDictationController: ObservableObject {
     /// Cancelled whenever the session ends, so it cannot fire over a later one.
     private var silenceWatchdog: Task<Void, Never>?
 
+    /// Keep the words heard before the interruption for the next press.
+    private func listeningEnded(by cause: DictationSession.Interruption) {
+        guard phase == .listening else { return }
+        Self.log.error("dictation interrupted: \(cause.message, privacy: .public)")
+        carryInterim()
+        if heard.isEmpty {
+            dictation.stop()
+            flashFailure(cause.message)
+        } else {
+            set(.interrupted)
+        }
+    }
+
+    private func carryInterim() {
+        carriedInterim = interim
+        lengthBeforeDrain = transcript.count
+        interim = ""
+    }
+
     private func finish() {
         silenceWatchdog?.cancel()
-        // Close the microphone in this turn: the recording indicator going out is
-        // how the user knows the key registered, and it must not wait on the
-        // drain below.
+        // In this turn: the recording indicator going out is how the user knows the
+        // key registered.
         dictation.closeInput()
-        // Keep the un-finalized text instead of discarding it. Unlike a meeting, a
-        // dictation ends *while* the last utterance is still interim, and
-        // `transcript` only accumulates finalized segments — so without this the
-        // last sentence is lost. The drain below still gives the recognizer its
-        // chance to finalize properly; this is the fallback for when it does not.
-        lastInterim = interim.trimmingCharacters(in: .whitespacesAndNewlines)
-        interim = ""
-        // Snapshotted in the same breath as the interim, so "did the drain
-        // finalize anything?" is measured from exactly the moment it was set
-        // aside.
-        let transcriptBeforeDrain = transcript.count
+        if phase == .listening { carryInterim() }
         set(.finishing)
-        // Chain onto the start task rather than replacing it: overwriting `work`
-        // while it is suspended inside `dictation.start` orphans it, and on
-        // resuming it re-installs `asr.onEvent` and reopens the microphone on a
-        // session this controller believes is finished.
-        let pending = work
         work = Task { [weak self] in
-            pending?.cancel()
-            await pending?.value
-            guard let self else { return }
-            // Read the transcript *after* the drain, never before: the sentence
-            // being spoken when the key was pressed has not been decoded yet, and
-            // a dictation is frequently only that sentence.
-            await self.dictation.settle()
-            guard !Task.isCancelled else {
-                Self.log.info("finish cancelled during drain")
-                self.dismiss()
-                return
-            }
-            // The drain usually finalizes the utterance, and then appending the
-            // interim duplicates the user's last sentence.
-            // `DictationTranscriptAssembler` owns that decision and is tested on it.
-            let drainProducedText = self.transcript.count > transcriptBeforeDrain
-            let carried = self.lastInterim.trimmingCharacters(in: .whitespacesAndNewlines)
-            let spoken = DictationTranscriptAssembler.assemble(
-                transcript: self.transcript,
-                carriedInterim: carried,
-                drainProducedText: drainProducedText,
-                segmentsCarryOwnSpacing: self.segmentsCarryOwnSpacing)
-            if !carried.isEmpty {
-                Self.log.notice("""
-                    interim \(carried.count, privacy: .public) chars: \
-                    drained=\(drainProducedText, privacy: .public), \
-                    kept=\(spoken.count > self.transcript.trimmingCharacters(in: .whitespacesAndNewlines).count, privacy: .public)
-                    """)
-            }
-            self.lastInterim = ""
+            guard let self, await self.dictation.settle(), !Task.isCancelled else { return }
+            let spoken = self.heard
             Self.log.info("""
                 finish: captured \(spoken.count, privacy: .public) chars, interim=\(self.interimCount, privacy: .public), mode=\(self.settingsProvider().promptQuickInsertMode.rawValue, privacy: .public)
                 """)
             guard !spoken.isEmpty else {
-                Self.log.info("finish: nothing captured, dismissing")
-                self.dismiss()
+                self.flashFailure("沒有聽到內容 Nothing was heard")
                 return
             }
             await self.compileAndInsert(spoken)
@@ -483,15 +379,18 @@ final class QuickDictationController: ObservableObject {
     /// One driver shared with the Prompt tab's 整理 button, so a mis-hearing is
     /// fixed once, in one place, with one set of safety checks.
     private func tidy(_ text: String) async -> TranscriptTidier.Report {
+        set(.tidying(fraction: 0))
         let report = await tidier.tidy(
             text, origin: .speech, mergesSelfCorrections: true,
-            onProgress: { [weak self] fraction in self?.set(.tidying(fraction: fraction)) }
+            onProgress: { [weak self] fraction in
+                guard let self, case .tidying = self.phase else { return }
+                self.set(.tidying(fraction: fraction))
+            }
         )
-        // `notice`, not `info`: **`Logger.info` is not persisted to the log store
-        // by default**, so `log show --predicate …` returns nothing for it, and
-        // this is the one line worth reading when a tidy pass looks inert.
+        // `notice`, because macOS does not store `info`. Counts only: the log must
+        // never hold what was said.
         Self.log.notice("""
-            tidy in=\(text.count, privacy: .public) out=\(report.text.count, privacy: .public) \(report.summary, privacy: .public) [\(report.changes(from: text), privacy: .public)]
+            tidy in=\(text.count, privacy: .public) out=\(report.text.count, privacy: .public) \(report.summary, privacy: .public)
             """)
         return report
     }
@@ -510,15 +409,13 @@ final class QuickDictationController: ObservableObject {
         guard !report.fallbacks.isEmpty else { return nil }
         let reason = PromptComposerViewModel.describe(report.fallbacks[0])
         return report.changedAnything
-            ? "部分整理被安全檢查擋下（\(reason)）Partly tidied"
-            : "整理被安全檢查擋下（\(reason)），已插入原文 Kept as dictated"
+            ? "只整理了一部分：\(reason.chinese) Partly tidied: \(reason.english)"
+            : "已插入原文：\(reason.chinese) Raw text inserted: \(reason.english)"
     }
 
     private func compileAndInsert(_ spoken: String) async {
         let settings = settingsProvider()
-        // Every mode but `Raw` runs a Qwen pass from here, so this is the one
-        // place the shared host can be reached.
-        didTouchSharedModels = settings.promptQuickInsertMode.needsLanguageModel
+        if settings.promptQuickInsertMode.needsLanguageModel { owesModelRelease = true }
         let text: String
         /// Something to say once the text has landed, or nil.
         var note: String?
@@ -538,7 +435,7 @@ final class QuickDictationController: ObservableObject {
             // than words, and removing them deterministically before the model
             // sees them is cheaper and safer than asking it to.
             let report = await tidy(cleaner.cleanup(spoken, origin: .speech))
-            guard !Task.isCancelled else { dismiss(); return }
+            guard !Task.isCancelled else { return }
             text = report.text
             note = tidyNote(report)
         case .compiledPrompt:
@@ -546,18 +443,13 @@ final class QuickDictationController: ObservableObject {
             // precisely where mis-heard terms come from, and a mangled identifier
             // survives compilation and lands in the editor looking deliberate.
             let cleaned = await tidy(cleaner.cleanup(spoken, origin: .speech)).text
+            guard !Task.isCancelled else { return }
             set(.compiling(tokens: 0))
             let result = await compiler.compile(
                 request: cleaned,
                 language: settings.promptOutputLanguage,
                 rulebook: rulebookProvider(),
                 symbolMode: settings.promptSymbolMode,
-                onDownload: { [weak self] fraction in
-                    Task { @MainActor in
-                        self?.set(.compiling(tokens: 0))
-                        self?.hud.update(phase: .warming, text: "下載模型 \(Int(fraction * 100))%")
-                    }
-                },
                 onProgress: { [weak self] produced in
                     Task { @MainActor in
                         guard let self, case .compiling = self.phase else { return }
@@ -566,7 +458,7 @@ final class QuickDictationController: ObservableObject {
                 },
                 prepareModel: preparingModelOnHUD
             )
-            guard !Task.isCancelled else { dismiss(); return }
+            guard !Task.isCancelled else { return }
             // A compile that cannot run is a reason to hand the transcript back,
             // not to lose it.
             if case let .modelUnavailable(reason) = result.outcome {
@@ -635,20 +527,10 @@ final class QuickDictationController: ObservableObject {
             // promises it: `setString` can be refused, and saying the words are
             // safe on the clipboard when they are not loses the whole dictation.
             let copied = Self.copyToPasteboard(text)
-            // The pane is offered, not opened. This runs at the end of a dictation
-            // started from another application: the user pressed a key to get text
-            // at their cursor, and answering with System Settings in front of
-            // whatever they were working in is a hijack even now that something has
-            // gone wrong. `requestAccessibilityOnce` cannot help either — macOS
-            // stops showing the dialog once a denial is recorded — so a button is
-            // the only honest offer. The text is on the pasteboard either way.
-            //
-            // Long enough to press: a 2.5-second panel is not a button.
             flashFailure(
-                (copied ? "已複製到剪貼簿 Copied · " : "無法複製到剪貼簿 Clipboard unavailable · ")
-                    + Permissions.accessibilityHint,
-                seconds: 8
-            )
+                copied ? "已複製，需輔助使用權限 Copied · needs Accessibility"
+                       : "無法複製，需輔助使用權限 Not copied · needs Accessibility",
+                seconds: 8, offering: .accessibility)
         } catch {
             // The inserter restores the user's pasteboard on its own error paths
             // before rethrowing, so the transcript is not on it here either.
@@ -679,8 +561,8 @@ final class QuickDictationController: ObservableObject {
             copied=\(copied, privacy: .public), reason=\(reason, privacy: .public)
             """)
         flashFailure(
-            copied ? "\(reason)．逐字稿已複製到剪貼簿 Transcript copied"
-                   : "\(reason)．且無法複製到剪貼簿 Clipboard also unavailable",
+            copied ? "逐字稿已複製 Copied · \(reason)"
+                   : "無法複製 Not copied · \(reason)",
             seconds: 4
         )
     }
@@ -698,24 +580,15 @@ final class QuickDictationController: ObservableObject {
     }
 
     /// Cancel everything and release the shared models' claim. Called before a
-    /// meeting starts.
+    /// meeting starts. Text already on its way to the cursor is let through.
     func cancelAndDrain() async {
-        // Cancel and drain BEFORE stopping the session: stopping first leaves the
-        // awaited start task free to finish and re-open everything `stop()` just
-        // closed, coming back `.listening` with no UI left to turn it off.
-        let pending = work
-        pending?.cancel()
-        if didTouchSharedModels {
-            await pending?.value
-        } else {
-            // Bounded for the same reason `cancel()` is: a meeting's Start awaits
-            // this, and a session parked in a download that ignores cancellation
-            // would block it for the length of that download.
-            await Deadline.run(Self.cancelDrainLimit) { await pending?.value }
+        // Nobody pressed ⎋ to throw the words away, so they end up on the clipboard.
+        if phase == .listening {
+            carryInterim()
+            if !heard.isEmpty { set(.interrupted) }
         }
-        work = nil
-        dictation.stop()
-        dismiss()
+        cancel()
+        await work?.value
     }
 
     // MARK: - State plumbing
@@ -736,72 +609,68 @@ final class QuickDictationController: ObservableObject {
     /// question is whether streaming revision reaches this flow at all.
     private var interimCount = 0
 
-    /// The recognizer has produced something, so it is genuinely running.
-    private func confirmListening() {
-        guard phase == .warming else { return }
-        set(.listening)
-    }
-
     private func setInterim(_ text: String) {
         interimCount += 1
-        confirmListening()
         interim = Self.normalized(text)
+        // The microphone is closed, but the last sentence can still be revised without being finalized.
+        if phase == .finishing || phase == .interrupted { carryInterim() }
         hud.update(phase: phase, text: displayText, live: interim)
     }
 
     private func appendFinalized(_ text: String) {
         interim = ""
         let text = Self.normalized(text)
-        confirmListening()
         Self.log.info("finalized segment: \(text.count, privacy: .public) chars")
         transcript = joined(transcript, text)
         hud.update(phase: phase, text: displayText, live: interim)
     }
 
-    private var displayText: String { joined(transcript, interim) }
+    private var displayText: String { interim.isEmpty ? heard : joined(transcript, interim) }
 
-    /// Join two recognizer segments, the way the running engine needs them joined.
-    ///
-    /// **The engine decides, not a guess about the characters.** The session
-    /// forwards segments untrimmed and `segmentsCarryTheirOwnSpacing` says whether
-    /// they already contain the join: Apple's progressive segments do, Nemotron's
-    /// whole utterances do not.
     private func joined(_ left: String, _ right: String) -> String {
         DictationTranscriptAssembler.join(
-            left, right, segmentsCarryOwnSpacing: segmentsCarryOwnSpacing)
+            left, right, segmentsCarryOwnSpacing: dictation.segmentsCarryOwnSpacing)
     }
 
-    /// The running engine's answer, remembered so it survives the engine being
-    /// released before the last join.
-    private var segmentsCarryOwnSpacing = false
-
-    private func set(_ next: Phase) {
+    private func set(_ next: DictationPhase, offering pane: PermissionPane? = nil) {
         phase = next
-        hud.update(phase: next, text: displayText, live: interim)
+        hud.update(phase: next, text: displayText, live: interim, offering: pane)
     }
 
     private func dismiss() {
         silenceWatchdog?.cancel()
-        silenceWatchdog = nil
-        lastInterim = ""
+        noteTimer?.cancel()
         phase = .idle
-        if didTouchSharedModels {
-            didTouchSharedModels = false
+        if owesModelRelease {
+            owesModelRelease = false
             didFinishWork()
         }
-        transcript = ""
-        interim = ""
+        clearText()
         releaseCancelKeys()
         hud.hide()
     }
 
-    /// Say why it stopped, then close.
-    ///
-    private func flashFailure(_ message: String, seconds: Double = 2.5) {
-        set(.failed(message))
-        Task { [weak self] in
+    private func clearText() {
+        transcript = ""
+        interim = ""
+        carriedInterim = ""
+        lengthBeforeDrain = 0
+    }
+
+    /// Closes the note on the panel. One handle, so an earlier note cannot close a
+    /// later one.
+    private var noteTimer: Task<Void, Never>?
+
+    /// Say why it stopped, then close. `pane` puts a button to that permission on
+    /// the panel.
+    private func flashFailure(
+        _ message: String, seconds: Double = 2.5, offering pane: PermissionPane? = nil
+    ) {
+        set(.failed(message), offering: pane)
+        noteTimer?.cancel()
+        noteTimer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
-            guard let self, case .failed = self.phase else { return }
+            guard let self, !Task.isCancelled, case .failed = self.phase else { return }
             self.dismiss()
         }
     }
@@ -821,9 +690,8 @@ final class QuickDictationController: ObservableObject {
     /// dispatched by the window server, so it is indifferent to which application
     /// is in front and to which display anything is on. It is how ⌃⌥Space works.
     ///
-    /// The cost is that ⎋ does not reach the frontmost application while it is
-    /// registered. That is bounded by the session — seconds, during which the user
-    /// is speaking rather than typing — and it is given back in
+    /// The cost is that ⎋ does not reach the frontmost application while the panel
+    /// is up; pressing it ends the session and gives the key back through
     /// `releaseCancelKeys`. The panel's ✕ covers the case where the registration
     /// is refused because another process already owns the key.
     private func installCancelKeys() {

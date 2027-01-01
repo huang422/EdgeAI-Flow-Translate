@@ -1,13 +1,11 @@
 import Foundation
 
 /// Tuning for `Endpointer`. Onset/endpoint detection is fully owned by the Silero
-/// VAD state machine; this only drops sub-`minSpeech` blips and force-flushes a
-/// non-stop talker at `maxSpeech` (Silero has no max-length cap on its own).
+/// VAD state machine; this only drops sub-`minSpeech` blips and gives an unfinished
+/// thought more time.
 public struct EndpointerConfig: Sendable, Equatable {
     /// Minimum voiced time before an utterance can finalize (drops coughs/clicks).
     public var minSpeech: TimeInterval
-    /// Hard cap so a non-stop talker still flushes to ASR/translation.
-    public var maxSpeech: TimeInterval
     /// How many acoustic endpoints may be deferred per utterance when the live
     /// text looks unfinished (semantic endpointing, see `SemanticEndpoint`).
     /// Each deferral waits for `semanticGrace` more audio seconds.
@@ -15,11 +13,9 @@ public struct EndpointerConfig: Sendable, Equatable {
     public var semanticGrace: TimeInterval
     public var extendUnpunctuatedSpeech: Bool
 
-    public init(minSpeech: TimeInterval = 0.30, maxSpeech: TimeInterval = 8,
-                maxGraceEndings: Int = 1, semanticGrace: TimeInterval = 0.8,
-                extendUnpunctuatedSpeech: Bool = false) {
+    public init(minSpeech: TimeInterval = 0.30, maxGraceEndings: Int = 1,
+                semanticGrace: TimeInterval = 0.8, extendUnpunctuatedSpeech: Bool = false) {
         self.minSpeech = minSpeech
-        self.maxSpeech = maxSpeech
         self.maxGraceEndings = max(0, maxGraceEndings)
         self.semanticGrace = max(0, semanticGrace)
         self.extendUnpunctuatedSpeech = extendUnpunctuatedSpeech
@@ -32,14 +28,14 @@ public struct EndpointerConfig: Sendable, Equatable {
 public enum EndpointEvent: Equatable, Sendable {
     /// Speech just started.
     case start
-    /// The current utterance should be finalized now.
+    /// The speaker really paused.
     case finalize
 }
 
 /// Pure utterance-boundary tracker driven by Silero `speechStart`/`speechEnd`
 /// events. Source-agnostic and deterministic so it is fully unit tested without a
-/// model. Silero decides starts/endpoints; this enforces a minimum/maximum length
-/// and gives an unfinished thought a bounded extension of the same silence.
+/// model. It decides when the recognizer may forget what it heard, which is only at
+/// a real pause; `SentenceStream` decides where captions break.
 public struct Endpointer {
     public private(set) var config: EndpointerConfig
     public private(set) var inUtterance = false
@@ -109,10 +105,7 @@ public struct Endpointer {
             return events
         }
 
-        if elapsed >= config.maxSpeech {
-            events.append(.finalize)
-            reset()
-        } else if speechEnded {
+        if speechEnded {
             let lastWordOrPunctuation = partial.last {
                 !$0.isWhitespace && !"」』）】》\u{201D}\u{2019}\"')]}".contains($0)
             }

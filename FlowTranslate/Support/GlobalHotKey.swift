@@ -21,31 +21,13 @@ final class GlobalHotKeyCenter {
 
     private init() { installDispatcher() }
 
-    /// Register a shortcut. `keyCode` is a virtual key code (e.g. `kVK_ANSI_C`),
-    /// `modifiers` a Carbon mask (e.g. `controlKey | optionKey`). The callback runs
-    /// on the main thread. Returns false if registration failed.
-    @discardableResult
-    func register(keyCode: Int, modifiers: Int, handler: @escaping () -> Void) -> Bool {
-        let id = nextId
-        nextId += 1
-        let hotKeyID = EventHotKeyID(signature: signature, id: id)
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            UInt32(keyCode), UInt32(modifiers), hotKeyID,
-            GetApplicationEventTarget(), 0, &ref
-        )
-        guard status == noErr, let ref else { return false }
-        hotKeyRefs[id] = ref
-        callbacks[id] = handler
-        return true
-    }
-
-    /// Register under a stable name, replacing any previous registration for it.
+    /// Register a shortcut under a stable name, replacing any previous registration
+    /// for it. `keyCode` is a virtual key code (e.g. `kVK_ANSI_C`), `modifiers` a
+    /// Carbon mask (e.g. `controlKey | optionKey`). The callback runs on the main
+    /// thread. Returns false if registration failed.
     ///
-    /// The unnamed `register` above has no way back: a Carbon hot key holds the
-    /// combination for the whole process, so a shortcut the user has switched off
-    /// still swallows the key press in every other application while doing
-    /// nothing. A setting that says "off" must actually release the key.
+    /// The name is the way back: a Carbon hot key holds the combination for the
+    /// whole process, so a setting that says "off" must actually release the key.
     @discardableResult
     func register(
         _ name: String, keyCode: Int, modifiers: Int, handler: @escaping () -> Void

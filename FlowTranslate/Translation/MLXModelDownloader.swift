@@ -45,9 +45,8 @@ final class MLXModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked
     /// without it MLX/swift-transformers silently falls back to raw text completion
     /// (no `<|im_start|>`/`<|im_end|>` turn markers, no assistant cue), so the model
     /// never stops — it rambles, repeats, ignores the target language and corrupts
-    /// JSON output. Requiring it here means a model fetched before this fix (missing
-    /// `chat_template.jinja`) reports incomplete and self-repairs by downloading just
-    /// that one small file on the next Start.
+    /// JSON output. Requiring it here means a model without `chat_template.jinja`
+    /// reports incomplete, and the next Start downloads just that one small file.
     var isComplete: Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: file("config.json").path),

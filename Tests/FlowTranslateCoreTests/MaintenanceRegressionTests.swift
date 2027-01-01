@@ -47,7 +47,6 @@ struct MaintenanceRegressionTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try FileTranscriptStore(directory: directory)
         let session = store.beginSession(settings: .default)
-        store.flush()
         let deadline = ContinuousClock.now + .seconds(4)
         var durable = false
         var index = 0
@@ -58,12 +57,12 @@ struct MaintenanceRegressionTests {
                 source: .system, sourceText: "checkpoint \(index)"))
             index += 1
             try await Task.sleep(for: .milliseconds(40))
-            if try !FileTranscriptStore(directory: directory).segments.isEmpty {
+            if store.history.latest() != nil {
                 durable = true
                 break
             }
         }
-        store.clear()
+        store.close()
         #expect(durable, "Continuous activity must not postpone every checkpoint")
     }
 
@@ -81,11 +80,11 @@ struct MaintenanceRegressionTests {
         let delivery = TranscriptEventDelivery()
         var received: [String] = []
         let producer = Task {
-            // The old 600 ms window would end before this finalization.
+            // Longer than any fixed wait a caller might be tempted to use.
             try await Task.sleep(for: .milliseconds(750))
             for text in ["first", "last"] {
-                delivery.send(.finalized(segment: ASRSegment(
-                    text: text, source: .microphone, startTime: 0, endTime: 1))) { event in
+                delivery.send(.finalized(ASRSegment(
+                    id: UUID(), text: text, source: .microphone, startTime: 0, endTime: 1))) { event in
                     if case .finalized(let segment) = event { received.append(segment.text) }
                 }
             }
@@ -198,6 +197,7 @@ private final class FakeAudioRouter: AudioRouting {
     var enableDelay: Duration?
     var activeSources: Set<AudioSourceType> = []
     var onChunk: ((AudioChunk) -> Void)?
+    var onSourceStopped: ((_ source: AudioSourceType, _ byUser: Bool) -> Void)?
     func enable(_ source: AudioSourceType) async throws {
         if let enableDelay { try await Task.sleep(for: enableDelay) }
         activeSources.insert(source)

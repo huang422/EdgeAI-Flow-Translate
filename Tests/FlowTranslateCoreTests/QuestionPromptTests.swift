@@ -215,13 +215,9 @@ struct PromptStepsTests {
     }
 
     /// A one-item numbered list reads as an unfinished list, so a single step is
-    /// not numbered — but it is still printed.
-    ///
-    /// It used to be dropped outright, on the reasoning that one step is the goal
-    /// restated. That is often true and was never checked, so a step carrying
-    /// something the goal did not say was deleted from the prompt. It also became
-    /// reachable by another route: hoisting a workflow directive out of a
-    /// two-step list leaves exactly one step behind, and that one was real.
+    /// not numbered — but it is still printed, because it can say something the goal
+    /// does not. Hoisting a workflow directive out of a two-step list leaves exactly
+    /// such a step behind.
     @Test("a single step is printed but not numbered")
     func oneStepIsNotAList() {
         let content = render(PromptIR(goal: "Rewrite the renderer", steps: ["Emit XML tags"]))
@@ -335,9 +331,6 @@ struct PromptDetailLevelTests {
         }
     }
 
-    /// One rule, one place. The level gate used to live in two: a switch that
-    /// said `out_of_scope` always printed, plus a content filter that quietly
-    /// removed one specific line from it.
     @Test("the linter's boundary and a stated one are gated the same way")
     func exclusionsAreGatedBySectionNotContent() {
         let injected = PromptOptimizer.autoFix(
@@ -350,10 +343,65 @@ struct PromptDetailLevelTests {
         #expect(render(stated, .full).contains("<out_of_scope>"))
     }
 
+    /// "不要動到 public API", compiled the way the compiler's own example shows it.
+    @Test("a stated prohibition reaches a compact prompt in every symbol mode")
+    func statedProhibitionSurvivesCompact() {
+        let ir = PromptIR(goal: "Refactor uploadChunk", constraints: ["TEST_PASS"],
+                          scopeExclusions: ["KEEP_API"])
+        for mode in PromptSymbolMode.allCases {
+            let content = PromptRenderer.render(ir, options: PromptRenderOptions(
+                symbolMode: mode, syncedSymbols: Set(PromptStdlib.all.symbols), detail: .compact
+            )).content
+            #expect(content.contains(mode == .off ? "Preserve every existing public API" : "KEEP_API"), "\(mode): \(content)")
+            #expect(!content.contains("Do not change:") && !content.contains("Don't change:"))
+        }
+    }
+
+    @Test("a boundary moves under constraints, and the linter's own line does not")
+    func onlyStatedBoundariesMove() {
+        let content = render(stated, .compact)
+        #expect(content.contains("touch the parser"), "\(content)")
+        let injected = PromptOptimizer.autoFix(PromptIR(goal: "Add a retry")).ir
+        #expect(!render(injected, .compact).contains("stated scope"))
+        #expect(render(injected, .full).contains("stated scope"))
+    }
+
+    /// A noun is a boundary under its own heading and means nothing under
+    /// `constraints`.
+    @Test(arguments: [
+        ("the parser", "Do not change: the parser"),
+        ("public API", "Do not change: public API"),
+        ("Do not touch the parser", "Do not touch the parser"),
+        ("Only edit the uploader", "Only edit the uploader"),
+        ("KEEP_API", "KEEP_API"),
+    ])
+    func aBareNounGetsAPrefix(_ exclusion: String, _ expected: String) {
+        let visible = PromptIR(goal: "x", scopeExclusions: [exclusion])
+            .visible(at: .compact, language: .english, rulebook: PromptStdlib.all)
+        #expect(visible.constraints == [expected])
+        #expect(visible.scopeExclusions.isEmpty)
+    }
+
+    @Test(arguments: [
+        ("OrderRepository 類別", "不要更動：OrderRepository 類別"),
+        ("不要動到 public API", "不要動到 public API"),
+        ("別改設定檔", "別改設定檔"),
+        ("只改 uploader", "只改 uploader"),
+    ])
+    func aBareNounGetsAPrefixInChinese(_ exclusion: String, _ expected: String) {
+        let visible = PromptIR(goal: "x", scopeExclusions: [exclusion])
+            .visible(at: .compact, language: .traditionalChinese, rulebook: PromptStdlib.all)
+        #expect(visible.constraints == [expected])
+    }
+
+    @Test("full output leaves the exclusions where they were")
+    func fullIsUntouched() {
+        #expect(stated.visible(at: .full, language: .english, rulebook: PromptStdlib.all) == stated)
+    }
+
     /// Symbols are counted on the sections that survive, not on the IR that went
-    /// in. A symbol living only inside a dropped section used to inflate
-    /// `usedSymbols`, put an unresolvable entry in the legend, drive the sync
-    /// hint, and downgrade the whole prompt to the written-out mode.
+    /// in. A symbol living only inside a dropped section would put an unresolvable
+    /// entry in the legend and downgrade the whole prompt to the written-out mode.
     @Test("symbols come from the sections that are printed")
     func symbolsFollowTheVisibleSections() {
         let ir = PromptIR(goal: "Refactor uploadChunk", failureCases: ["NO_DEPS"])
@@ -478,7 +526,7 @@ struct QuestionLintTests {
 struct SpokenChineseQuestionTests {
 
     /// The A-not-A family is recognised structurally by `ChineseQuestionForms`,
-    /// so every verb works — not only the seven that used to be listed.
+    /// so every verb works, not only listed ones.
     @Test(arguments: [
         "口述快捷鍵要怎麼關掉", "這個該怎麼修", "該如何設定專案資料夾",
         "字幕框為什麼一直在動", "規則本的 question 跟 task 有什麼差別",

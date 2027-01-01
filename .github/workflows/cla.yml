@@ -11,9 +11,11 @@
 #    (Settings → Secrets and variables → Actions → New repository secret).
 #    The bot uses it to record signatures in a file on the `cla-signatures`
 #    branch of this same repo.
+# 3. Set the repository variable CLA_ENABLED to true
+#    (Settings → Secrets and variables → Actions → Variables).
 #
-# Until the secret is set, the workflow simply does nothing (PRs are not blocked
-# automatically — fall back to the manual line in CONTRIBUTING.md / CLA.md).
+# Until CLA_ENABLED is true, the workflow does nothing. PRs are not blocked, so use
+# the manual line in CLA.md.
 # ─────────────────────────────────────────────────────────────────────────────
 
 name: CLA

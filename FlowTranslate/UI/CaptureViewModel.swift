@@ -3,7 +3,6 @@ import Combine
 import AppKit
 import Carbon.HIToolbox
 import UniformTypeIdentifiers
-import Translation
 import OSLog
 import FlowTranslateCore
 
@@ -25,9 +24,9 @@ struct CaptionLine: Identifiable, Equatable {
 final class CaptureViewModel: ObservableObject {
     static let log = Logger(subsystem: "dev.flowtranslate.app", category: "model")
 
-    // Audio sources
-    @Published var micEnabled = false
-    @Published var systemEnabled = false
+    // Audio sources: whether each device is open. What the user picked is in `settings`.
+    @Published private(set) var micEnabled = false { didSet { syncOverlayState() } }
+    @Published private(set) var systemEnabled = false { didSet { syncOverlayState() } }
     /// Input levels, in their own observable object.
     ///
     /// Separate because they update at 12 Hz **per source**: on the view model
@@ -41,16 +40,22 @@ final class CaptureViewModel: ObservableObject {
 
     // Recognition / captions
     @Published var asrState: ASRState = .idle {
-        didSet { overlay.model.listenState = asrState.overlayListenState }
+        didSet { syncOverlayState() }
     }
+    /// True from pressing Stop until the last sentence is stored.
+    @Published private(set) var isStopping = false
+    /// Stop came before the speech model was ready: it waits, then transcribes what was said.
+    @Published private(set) var isCatchingUp = false
     @Published var interimText = ""
     @Published var interimChinese = ""
     @Published var lines: [CaptionLine] = []
+    /// Lives here, not in the view, because it decides which old lines may go.
+    @Published private(set) var follow = TranscriptFollow()
     /// Clearing `statusAction` here rather than at every write site: this is set
     /// from dozens of places and only two of them offer a button, so a stale
     /// "開啟設定" would otherwise outlive the message that justified it and sit
     /// beside something unrelated.
-    @Published var statusMessage = "Idle" {
+    @Published var statusMessage: StatusLine = "待命 Idle" {
         didSet { statusAction = nil }
     }
     /// A privacy pane offered alongside `statusMessage`, or nil. Set *after* the
@@ -71,10 +76,10 @@ final class CaptureViewModel: ObservableObject {
     @Published var isSummarizing = false
 
     /// Human-readable second-caption status (language pair + translation method).
-    @Published var translationStatus = ""
+    @Published var translationStatus: StatusLine = ""
 
     /// Model download/prefetch status (e.g. the Qwen model fetched at Start).
-    @Published var modelStatus = ""
+    @Published var modelStatus: StatusLine = ""
     /// Identifies the most recent auto-clearing message, so a later one can't be
     /// wiped by an older one's timer.
     private var modelStatusFlash = UUID()
@@ -83,13 +88,13 @@ final class CaptureViewModel: ObservableObject {
     /// "downloaded") that never clears sits in the footer for the rest of the
     /// meeting pretending to be current state. Problems still use `modelStatus`
     /// directly and stay put until something replaces them.
-    private func flashModelStatus(_ text: String, seconds: Double = 4) {
-        modelStatus = text
+    private func flashModelStatus(_ line: StatusLine, seconds: Double = 4) {
+        modelStatus = line
         let token = UUID()
         modelStatusFlash = token
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
-            guard let self, self.modelStatusFlash == token else { return }
+            guard let self, self.modelStatusFlash == token, self.modelStatus == line else { return }
             self.modelStatus = ""
         }
     }
@@ -99,12 +104,6 @@ final class CaptureViewModel: ObservableObject {
     @Published var showModelDownloadPrompt = false
     /// True while the launch-time bulk download runs.
     @Published var isDownloadingModels = false
-
-    /// True when launch found a crashed (never-ended) session on disk — the UI
-    /// offers to recover it for export/summary, or discard it (FR-008).
-    @Published var showRecoveryPrompt = false
-    /// Number of transcript sentences in the recoverable session (for the prompt).
-    @Published private(set) var recoverableCount = 0
 
     enum TranslationMethod { case none, apple, mlx }
     private var translationMethod: TranslationMethod = .apple
@@ -151,9 +150,6 @@ final class CaptureViewModel: ObservableObject {
         return nil
     }
 
-    /// The Prompt tab's view model. Shares this object's ASR service and Qwen
-    /// host — the feature adds no resident model memory. `lazy` because it
-    /// captures `self`.
     /// Whether the composer has been built yet, so settings changes can reach it
     /// without being the thing that creates it.
     private var isComposerLoaded = false
@@ -164,11 +160,8 @@ final class CaptureViewModel: ObservableObject {
     /// The three prompt workloads are separate `ObservableObject`s, and the busy
     /// banner is derived from all three at once: the Prompt tab is blocked while
     /// the hotkey or the eval runs, and vice versa. A view observing one of them
-    /// is not redrawn when another changes, so the banner appeared when a
-    /// workload started and then stayed after it stopped — until an unrelated
-    /// edit happened to force a redraw. Re-emitting each child's *phase* (not its
-    /// text, which changes per keystroke) through this object gives every view a
-    /// single thing to observe, and the banner clears the moment work ends.
+    /// is not redrawn when another changes, so each child's *phase* (not its text,
+    /// which changes per keystroke) is re-emitted through this object.
     private var workloadObservers: [AnyCancellable] = []
 
     /// Delivery is deferred by one hop because a child's `objectWillChange` can
@@ -182,6 +175,8 @@ final class CaptureViewModel: ObservableObject {
             .store(in: &workloadObservers)
     }
 
+    /// The Prompt tab's view model. Shares this object's ASR service and Qwen host,
+    /// so no model is in memory twice. `lazy` because it captures `self`.
     lazy var composer: PromptComposerViewModel = {
         isComposerLoaded = true
         return makeComposer()
@@ -200,10 +195,8 @@ final class CaptureViewModel: ObservableObject {
                 return self.sharedModelBlocker(excluding: .composer)
             },
             didFinishWork: { [weak self] in self?.schedulePromptModelRelease() },
-            // `self?.method() ?? default` collapses BOTH optionals: the method
-            // returns nil for success, and `??` replaced that nil with the
-            // failure string — so every successful load was reported as a
-            // failure. The two cases have to be separated explicitly.
+            // Not `self?.method() ?? default`, which collapses BOTH optionals: the
+            // method returns nil for success.
             prepareModel: { [weak self] in
                 guard let self else { return "已結束 Cancelled" }
                 return await self.ensureQwenReadyForPrompt()
@@ -247,7 +240,8 @@ final class CaptureViewModel: ObservableObject {
         prepareModel: { [weak self] in
             guard let self else { return "已結束 Cancelled" }
             return await self.ensureQwenReadyForPrompt()
-        }
+        },
+        modelDownload: { [weak self] in self?.qwenDownloadPct.map { Double($0) / 100 } }
     ) }
 
     /// Grades the prompt pipeline against the real model. Shares the same host,
@@ -294,6 +288,13 @@ final class CaptureViewModel: ObservableObject {
         isComposerLoaded ? composer.rulebook : RulebookStore.load()
     }
 
+    /// Back to the bundled rules. The composer holds its own copy, and would save
+    /// it over the reset at the next edit.
+    func resetRulebook() {
+        RulebookStore.reset()
+        if isComposerLoaded { composer.rulebook = PromptStdlib.all }
+    }
+
     /// Cancel and await whatever prompt work exists. Never builds one to cancel
     /// it: an object that does not exist has nothing on the GPU.
     private func drainPromptWorkloads() async {
@@ -324,10 +325,9 @@ final class CaptureViewModel: ObservableObject {
     /// Rolling bilingual context (source→translation pairs) for the on-device Qwen
     /// translator so the second caption stays coherent across lines (pronouns,
     /// recurring terms translated the same way). Reset at the start of each
-    /// session and when the language pair changes. Capacity covers the maximum
-    /// in-flight depth (1 running + 3 queued) so waiting sentences keep their
-    /// preceding pairs; the prompt itself only uses the last two entries.
-    private let mlxContext = BilingualContextBuffer(capacity: 5)
+    /// session and when the language pair changes. The last waiting sentence still
+    /// needs the two before it, after the one running and a full queue.
+    private lazy var mlxContext = BilingualContextBuffer(capacity: mlxQueueLimit + 3)
 
     // In-flight on-device (Qwen/MLX) translations, keyed by sentence id. Tracked so
     // `endMeeting()` can wait for any running GPU generation to finish BEFORE the
@@ -335,6 +335,14 @@ final class CaptureViewModel: ObservableObject {
     // `GPU.clearCache()` mid-generation (a documented crash hazard). `accepting-
     // Translations` gates new ones so none can start once the meeting is stopping.
     private var inflightTranslations: [UUID: Task<Void, Never>] = [:]
+    /// Finished sentences whose final Apple translation has not arrived yet.
+    private var awaitingApple: [UUID: AppleRequest] = [:]
+    private struct AppleRequest {
+        let asked = ContinuousClock.now
+        /// The live translation holds words that went to the next sentence.
+        let liveIsTooLong: Bool
+        var draftIsShown = false
+    }
     private var acceptingTranslations = true
 
     // Bounded Qwen translation queue: the model generates ONE sentence at a time,
@@ -346,11 +354,11 @@ final class CaptureViewModel: ObservableObject {
     private struct PendingMLXSentence { let id: UUID; let text: String }
     private var mlxQueue: [PendingMLXSentence] = []
     private var mlxRunning = false
-    private let mlxQueueLimit = 3
+    private let mlxQueueLimit = 8
 
     // Transcript correction (accurate track). Deliberately a SEPARATE, lower
     // priority queue from translation: a correction is never on screen, so it
-    // must never make a viewer wait for a subtitle. It only starts when the
+    // must never make a viewer wait for a subtitle. It only runs while the
     // translation queue is idle, and its own backlog is bounded the same way —
     // beyond `correctionQueueLimit` the oldest waiting sentence is dropped and
     // keeps its raw ASR text.
@@ -360,7 +368,7 @@ final class CaptureViewModel: ObservableObject {
     private var correctionRunning = false
     private var inflightCorrection: Task<Void, Never>?
     private var acceptingCorrections = false
-    private let correctionQueueLimit = 4
+    private let correctionQueueLimit = 12
 
     // Echo suppression: when system audio is playing through speakers, the mic
     // mostly hears that same audio → skip mic input to avoid garbled double
@@ -383,9 +391,9 @@ final class CaptureViewModel: ObservableObject {
     // (during a meeting), never at app launch. Shared so concurrent sentences
     // load it once. The files are pre-downloaded to disk at meeting Start.
     private var qwenLoadTask: Task<Void, Never>?
-    // Consecutive Qwen memory-load failures. A failed load no longer poisons the
-    // whole meeting: the task handle is cleared so the NEXT sentence retries,
-    // up to `qwenLoadFailureLimit` attempts before translation is disabled.
+    // Consecutive Qwen memory-load failures. The task handle is cleared after one,
+    // so the NEXT sentence retries, up to `qwenLoadFailureLimit` attempts before
+    // translation is disabled.
     private var qwenLoadFailures = 0
     private let qwenLoadFailureLimit = 2
     // Background download-to-disk of the Qwen model, kicked off at meeting Start
@@ -397,7 +405,6 @@ final class CaptureViewModel: ObservableObject {
     // independently animating footer rows.
     private var asrDownloadPct: Int?
     private var qwenDownloadPct: Int?
-    private var diarDownloadPct: Int?
 
     /// Release the shared Qwen model from **memory**. Safe from any call site.
     ///
@@ -431,24 +438,33 @@ final class CaptureViewModel: ObservableObject {
         qwenHost.unload()         // frees the container + returns the MLX cache to the OS
     }
 
+    /// Translation needs no Qwen any more. A release ends every dictation and compile, and
+    /// changing a caption setting is no reason to throw spoken words away.
+    private func releaseQwenAfterTranslation() async {
+        if busyPromptWorkloads { schedulePromptModelRelease() } else { await releaseQwen() }
+    }
+
     /// Free the shared Qwen model once the prompt features have been idle for a
     /// while.
     ///
     /// Without this, a user who only ever uses the Prompt tab loads ~2.3 GB on
-    /// their first compile and it stays resident until the app quits — the
-    /// meeting paths were the only ones that ever released it. Debounced rather
-    /// than immediate because compiling twice in a row is the normal case, and
+    /// their first compile and it stays resident until the app quits. Debounced
+    /// rather than immediate because compiling twice in a row is the normal case, and
     /// reloading between them would cost more than it saves.
     func schedulePromptModelRelease() {
         promptIdleReleaseTask?.cancel()
         promptIdleReleaseTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(90))
             guard !Task.isCancelled, let self else { return }
-            guard self.asrState == .idle, !self.isSummarizing, !self.isDownloadingModels,
-                  !self.busyPromptWorkloads
-            else { return }
+            // A meeting that does not translate with Qwen has no use for it either.
+            guard self.asrState == .idle || self.translationMethod != .mlx,
+                  !self.isSummarizing, !self.isDownloadingModels, !self.busyPromptWorkloads
+            else {
+                self.schedulePromptModelRelease()
+                return
+            }
             await self.releaseQwen()
-            self.modelStatus = ""
+            if self.asrState == .idle { self.modelStatus = "" }
         }
     }
 
@@ -478,7 +494,7 @@ final class CaptureViewModel: ObservableObject {
 
     var promptModelState: PromptModelState {
         if qwenHost.isLoaded { return .loaded }
-        if qwenPrefetchTask != nil {
+        if qwenPrefetchTask != nil || qwenDownloadPct != nil {
             return .downloading(qwenDownloadPct.map { Double($0) / 100 })
         }
         if !qwenHost.isComplete { return .unavailable("模型尚未下載 Model not downloaded") }
@@ -511,9 +527,8 @@ final class CaptureViewModel: ObservableObject {
             switch engine {
             case .nemotron:
                 // Fetches the variant *and* loads the weights, which then stay
-                // resident: `stopStream(keepModelsResident:)` no longer frees them
-                // between dictations, so this is paid once per tab visit rather
-                // than once per sentence.
+                // resident between dictations, so this is paid once per tab visit
+                // rather than once per sentence.
                 await self.asr.prewarmVariant(language: language, tier: PromptDictation.tier)
             case .appleSpeech:
                 if #available(macOS 26.0, *) {
@@ -527,8 +542,8 @@ final class CaptureViewModel: ObservableObject {
         guard !AppEnvironment.isUIFixture else { return }
         guard !isSharedModelBusy else { return }
         prewarmDictationASR()
-        promptIdleReleaseTask?.cancel()
-        promptIdleReleaseTask = nil
+        // Restarted, not stopped: opening the tab is no promise to use the model.
+        if qwenHost.isLoaded { schedulePromptModelRelease() }
         prefetchQwen()
     }
 
@@ -547,16 +562,16 @@ final class CaptureViewModel: ObservableObject {
                             // During Start, fold into the single composed line.
                             self.composeLoadingStatus()
                         } else {
-                            self.modelStatus = "下載 Qwen 模型（翻譯／摘要用）… \(Int(p * 100))%"
+                            self.modelStatus = "下載 Qwen 模型 Downloading the Qwen model… \(Int(p * 100))%"
                         }
                     }
                 }
                 self.qwenDownloadPct = nil
-                self.flashModelStatus("Qwen 模型已下載（用到時載入記憶體）")
+                self.flashModelStatus("Qwen 模型已下載 Qwen model downloaded")
             } catch {
                 Self.log.error("Qwen prefetch failed: \(String(reflecting: error), privacy: .public)")
                 self.qwenDownloadPct = nil
-                self.modelStatus = "Qwen 模型下載失敗：\(Self.humanizeError(error))"
+                self.modelStatus = .problem("Qwen 模型下載失敗 Qwen download failed: \(Self.humanizeError(error))")
             }
         }
     }
@@ -575,9 +590,8 @@ final class CaptureViewModel: ObservableObject {
     /// through here, so the ~2.3 GB model is loaded once regardless of which one
     /// needs it first.
     ///
-    /// A failed load clears the task handle so the NEXT sentence retries (a
-    /// transient failure — e.g. momentary memory pressure — no longer kills
-    /// translation for the whole meeting). After `qwenLoadFailureLimit`
+    /// A failed load clears the task handle so the NEXT sentence retries, because
+    /// momentary memory pressure must not end translation for the whole meeting. After `qwenLoadFailureLimit`
     /// consecutive failures the feature stays off with a persistent status.
     private func ensureQwenReady(
         report: @escaping @MainActor (QwenLoadPhase) -> Void
@@ -596,7 +610,10 @@ final class CaptureViewModel: ObservableObject {
                     }
                     try Task.checkCancellation()
                     try await self.qwenHost.ensureLoaded { p in
-                        Task { @MainActor in report(.loading(p)) }
+                        Task { @MainActor in
+                            self.qwenDownloadPct = p < 1 ? Int(p * 100) : nil
+                            report(.loading(p))
+                        }
                     }
                     self.qwenLoadFailures = 0
                     // Clear on success too. A finished task left in the handle
@@ -606,9 +623,11 @@ final class CaptureViewModel: ObservableObject {
                     self.qwenLoadTask = nil
                     report(.ready)
                 } catch is CancellationError {
+                    self.qwenDownloadPct = nil
                     self.qwenLoadTask = nil
                 } catch {
                     Self.log.error("Qwen load failed: \(String(reflecting: error), privacy: .public)")
+                    self.qwenDownloadPct = nil
                     self.qwenLoadFailures += 1
                     // Clear the handle so the next sentence can retry the load.
                     self.qwenLoadTask = nil
@@ -627,13 +646,15 @@ final class CaptureViewModel: ObservableObject {
     private func ensureQwenReadyForTranslation(srcName: String, tgtName: String) async -> Bool {
         await ensureQwenReady { [weak self] phase in
             guard let self else { return }
-            let pair = "翻譯語言：\(srcName) → \(tgtName)"
+            let pair = "翻譯 Translation: \(srcName) → \(tgtName)"
             switch phase {
-            case .loading(nil):        self.translationStatus = "\(pair) · Qwen 模型載入中…"
-            case .loading(let p?):     self.translationStatus = "\(pair) · Qwen 模型載入中… \(Int(p * 100))%"
-            case .ready:               self.translationStatus = "\(pair) · Qwen 模型翻譯（已載入）"
-            case .failedRetryable:     self.translationStatus = "翻譯語言：Qwen 載入失敗，下一句自動重試"
-            case .failedFinal:         self.translationStatus = "翻譯語言：Qwen 載入失敗，本場翻譯已停用（第一字幕不受影響）"
+            case .loading(nil):        self.translationStatus = "\(pair) · 載入 Qwen 模型 Loading Qwen…"
+            case .loading(let p?):     self.translationStatus = "\(pair) · 載入 Qwen 模型 Loading Qwen… \(Int(p * 100))%"
+            case .ready:               self.translationStatus = "\(pair) · Qwen（說完一句後 after each sentence）"
+            case .failedRetryable:
+                self.translationStatus = .problem("Qwen 載入失敗，下一句再試 Qwen did not load, trying again with the next sentence")
+            case .failedFinal:
+                self.translationStatus = .problem("Qwen 無法載入，本場沒有翻譯，原文字幕照常 Qwen cannot load: no translation in this meeting, captions go on")
             }
         }
     }
@@ -651,9 +672,6 @@ final class CaptureViewModel: ObservableObject {
         return false
     }
 
-    /// Await the shared model for transcript correction. Reported on `modelStatus`,
-    /// not `translationStatus`: correction can be on while Apple handles
-    /// translation, and a translation-flavoured message would be a lie there.
     /// Load the shared model for a prompt compile, narrating on `modelStatus`.
     ///
     /// Returns `nil` on success, or a message to show when the model cannot be
@@ -661,11 +679,8 @@ final class CaptureViewModel: ObservableObject {
     /// prompt features inherit the consecutive-failure budget, the single shared
     /// load task, and the wait on the at-Start prefetch.
     func ensureQwenReadyForPrompt() async -> String? {
-        // A user-initiated compile is a retry request. The budget exists to stop
-        // a broken install being retried on every caption of a meeting — it was
-        // never meant to outlive that meeting, but it was only ever reset at the
-        // next Start, so two failed loads left every prompt compile reporting
-        // "model unavailable" indefinitely with no way back.
+        // A user-initiated compile is a retry request. The budget only exists to stop
+        // a broken install being retried on every caption of a meeting.
         if !qwenHost.isLoaded, qwenLoadFailures >= qwenLoadFailureLimit {
             qwenLoadFailures = 0
         }
@@ -673,15 +688,15 @@ final class CaptureViewModel: ObservableObject {
         let ready = await ensureQwenReady { [weak self] phase in
             guard let self else { return }
             switch phase {
-            case .loading(nil):    self.modelStatus = "Prompt：Qwen 模型載入中…"
-            case .loading(let p?): self.modelStatus = "Prompt：Qwen 模型載入中… \(Int(p * 100))%"
-            case .ready:           self.flashModelStatus("Prompt：模型已就緒")
+            case .loading(nil):    self.modelStatus = "載入 Qwen 模型 Loading Qwen…"
+            case .loading(let p?): self.modelStatus = "載入 Qwen 模型 Loading Qwen… \(Int(p * 100))%"
+            case .ready:           self.flashModelStatus("Qwen 模型已就緒 Qwen is ready")
             case .failedRetryable:
-                self.modelStatus = "Prompt：模型載入失敗，可再試一次"
-                failure = "模型載入失敗，可再試一次 Model load failed — try again"
+                failure = "模型載入失敗，可再試一次 Model load failed, try again"
+                self.modelStatus = .problem("Qwen 載入失敗，可再試一次 Qwen did not load, try again")
             case .failedFinal:
-                self.modelStatus = "Prompt：模型載入連續失敗，已停用（請檢查網路或磁碟空間）"
-                failure = "模型連續載入失敗，已停止重試 Model load failed repeatedly"
+                failure = "模型連續載入失敗 Model load failed repeatedly"
+                self.modelStatus = .problem("Qwen 連續載入失敗，請檢查網路與磁碟空間 Qwen keeps failing to load. Check the network and disk space.")
             }
         }
         if ready { return nil }
@@ -690,15 +705,20 @@ final class CaptureViewModel: ObservableObject {
         return failure ?? "模型無法載入 Model unavailable"
     }
 
+    /// Await the shared model for transcript correction. Reported on `modelStatus`,
+    /// not `translationStatus`: correction can be on while Apple handles
+    /// translation, and a translation-flavoured message would be a lie there.
     private func ensureQwenReadyForCorrection() async -> Bool {
         await ensureQwenReady { [weak self] phase in
             guard let self else { return }
             switch phase {
-            case .loading(nil):        self.modelStatus = "AI 校正：Qwen 模型載入中…"
-            case .loading(let p?):     self.modelStatus = "AI 校正：Qwen 模型載入中… \(Int(p * 100))%"
-            case .ready:               self.flashModelStatus("AI 校正：已就緒（字幕不受影響）")
-            case .failedRetryable:     self.modelStatus = "AI 校正：模型載入失敗，下一句自動重試"
-            case .failedFinal:         self.modelStatus = "AI 校正：模型載入失敗，本場已停用（逐字稿保留原文）"
+            case .loading(nil):        self.modelStatus = "AI 校正 AI correction: 載入模型 Loading…"
+            case .loading(let p?):     self.modelStatus = "AI 校正 AI correction: 載入模型 Loading… \(Int(p * 100))%"
+            case .ready:               self.flashModelStatus("AI 校正已就緒 AI correction is ready")
+            case .failedRetryable:
+                self.modelStatus = .problem("AI 校正載入失敗，下一句再試 AI correction did not load, trying again with the next sentence")
+            case .failedFinal:
+                self.modelStatus = .problem("AI 校正無法載入，本場逐字稿保留原文 AI correction cannot load, so this transcript stays as recognized")
             }
         }
     }
@@ -742,47 +762,31 @@ final class CaptureViewModel: ObservableObject {
     private var segmentIndex = 0
     private var lastSummaryEN: Summary?
     private var lastSummaryZH: Summary?
-    /// Id of the sentence currently shown in the floating overlay, so a late
-    /// translation only updates the overlay if it still belongs to that sentence.
-    private var currentOverlayId: UUID?
-
     // Live (interim) translation: translate the in-progress sentence on a
     // throttle so the second caption updates in real time, not only on finalize.
     private var currentInterimId: UUID?
+    /// What the newest live translation was made from.
+    private var sentInterimText = ""
     private var pendingInterimText: String?
     private var lastInterimTranslateAt: Date = .distantPast
     private var interimThrottleTask: Task<Void, Never>?
     private var interimInFlight = false
     private let interimTranslateInterval: TimeInterval = 0.2
+    /// The sentence shown live, or nil between sentences.
+    private var liveSentence: UUID?
     /// Audio source of the current interim line (drives the overlay source dot).
     private var currentInterimSource: AudioSourceType = .system
     /// Read-only accessor for the UI (updates alongside the published `interimText`).
     var currentInterimSourceForUI: AudioSourceType { currentInterimSource }
 
     // Per-source interim state: both pipelines produce partials, but only ONE
-    // owns the display (arbiter with 1 s hysteresis) — two sources overwriting a
+    // owns the display (arbiter with hysteresis) — two sources overwriting a
     // single interim line was a major caption-flicker source in meetings.
-    private var interimBySource: [AudioSourceType: String] = [:]
-    /// Stable id per in-progress utterance: minted at the first partial and
-    /// REUSED as the last sentence's transcript id on finalize, so the overlay
-    /// slot morphs in place (same identity) instead of jumping.
-    private var utteranceIds: [AudioSourceType: UUID] = [:]
-    /// Audio time of the newest partial per source.
-    ///
-    /// The pipeline gives a partial no utterance identity, so this view model
-    /// infers the boundary from "the previous utterance has finalized". That
-    /// inference is wrong whenever a finalize arrives *after* the next utterance
-    /// has already started producing partials — which is the ordinary case when
-    /// someone keeps talking, because the decode lags the speech. The finalize
-    /// then claimed the partial that was on screen, overwrote the sentence being
-    /// spoken with the previous one, and cleared its live translation.
-    ///
-    /// Comparing audio times settles it without needing an identity: a partial
-    /// covering audio past the segment's end cannot be part of that segment.
-    private var lastInterimAudioTime: [AudioSourceType: TimeInterval] = [:]
-    private var interimArbiter = InterimSourceArbiter(holdInterval: 1.0)
-    /// Display-side stabilizer for the overlay's live translation (prefix-freeze:
-    /// only ever extends, never rewrites the head; resyncs after 3 conflicts).
+    private var openSentences: [AudioSourceType: (id: UUID, text: String)] = [:]
+    private var interimArbiter = InterimSourceArbiter()
+    /// What the first source said while the second was still opening.
+    private var earlyEvents: [TranscriptEvent] = []
+    /// Decides what of each live translation is worth showing.
     private var interimZhStable = PrefixStableText()
 
     /// Turns the diarizer's `Speaker 1` into `Claude Mango`.
@@ -835,7 +839,7 @@ final class CaptureViewModel: ObservableObject {
                 // hears is mostly the speakers (echo) → drop it so the same content
                 // isn't transcribed twice / garbled. Use the system track instead.
                 // Both flags read under the lock (`systemSourceOn` is written by
-                // the UI thread in toggleSystem).
+                // the UI thread in setSource).
                 let suppress = self.echoLock.withLock {
                     self.micSuppressionEnabled && self.systemSourceOn
                         && Date().timeIntervalSince(self.lastSystemVoiceAt) < 0.8
@@ -844,56 +848,73 @@ final class CaptureViewModel: ObservableObject {
                 self.asr.feed(chunk)
             }
         }
+        router.onSourceStopped = { [weak self] source, byUser in
+            Task { @MainActor in await self?.sourceStopped(source, byUser: byUser) }
+        }
         asr.onEvent = { [weak self] event in
             self?.handle(event)
         }
-        asr.onModelLoading = { [weak self] _ in
+        asr.onModelStage = { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.modelStage = self.asr.modelStage
                 self.refreshWarmingState()
                 if self.captionPrewarmInProgress, self.asrState == .idle,
                    let failure = self.asr.modelLoadFailure {
-                    self.statusMessage = "模型預熱失敗：\(failure)。可按「開始」重試。"
+                    Self.log.error("speech model preload failed: \(failure, privacy: .public)")
+                    self.statusMessage = .problem("語音模型載入失敗，可按「開始」重試 "
+                        + "The speech model failed to load. Press Start to try again.")
                 }
                 if self.asr.isWarm || self.asr.modelLoadFailure != nil {
                     self.captionPrewarmInProgress = false
                 }
             }
         }
-        asr.onVadUnavailable = { [weak self] msg in
-            Task { @MainActor in self?.statusMessage = "⚠️ " + msg }
+        asr.onAudioLost = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.asrState.isMeetingActive, !self.didReportLostAudio else { return }
+                self.didReportLostAudio = true
+                self.statusMessage = .problem("辨識落後超過 30 秒，已略過最早的一段聲音 "
+                    + "Recognition is over 30 s behind, so the oldest audio was skipped")
+            }
+        }
+        asr.onVadUnavailable = { [weak self] _ in
+            Task { @MainActor in
+                self?.statusMessage = .problem("語音偵測無法使用，字幕照常，斷句可能較差 No voice detection: captions go on, but breaks may be worse")
+            }
         }
         asr.onDiarizationLoadProgress = { [weak self] p in
             Task { @MainActor in
-                guard let self else { return }
-                self.diarDownloadPct = Int(p * 100)
-                if self.asrState == .loading {
-                    self.composeLoadingStatus()   // fold into the single Start line
-                } else {
-                    self.modelStatus = "下載講者辨識模型（pyannote）… \(Int(p * 100))%"
-                }
-                if p >= 1 { self.diarDownloadPct = nil }
+                self?.modelStatus = p < 1
+                    ? "下載講者模型 Downloading the speaker model… \(Int(p * 100))%" : ""
             }
         }
         asr.onDiarizationUnavailable = { [weak self] msg in
-            Task { @MainActor in self?.statusMessage = "⚠️ 講者辨識無法使用（字幕不受影響）: " + msg }
+            Task { @MainActor in
+                self?.modelStatus = ""
+                Self.log.error("speaker model: \(msg, privacy: .public)")
+                self?.statusMessage = .problem("沒有講者名稱，字幕照常 No speaker names, captions go on")
+            }
         }
-        translation.onResult = { [weak self] id, zh in
-            self?.applyTranslation(id: id, chinese: zh)
+        translation.onResult = { [weak self] id, zh, stage in
+            self?.applyTranslation(id: id, chinese: zh, stage: stage)
+        }
+        translation.onFailure = { [weak self] id in
+            self?.translationFailed(id: id)
         }
         translation.onUnavailable = { [weak self] in
-            self?.statusMessage = "翻譯語言包未安裝，請在彈出視窗允許下載 (System Settings > Translation Languages)"
+            self?.statusMessage = .problem("缺少翻譯語言包：請允許下載，或到 系統設定 → 一般 → 語言與地區 → 翻譯語言 "
+                + "Language pack missing: allow the download, or see System Settings > General > Language & Region > Translation Languages")
         }
-        // Persist a dragged overlay position / font step made from the overlay's own
-        // hover controls.
+        // Persist what the overlay's own hover controls change.
         overlay.onPositionChanged = { [weak self] origin in
             self?.settings.overlayBottomAnchor = origin
         }
         overlay.onReset = { [weak self] in
-            self?.resetOverlaySettings()
+            self?.settings.overlayBottomAnchor = nil
         }
         if AppEnvironment.isUIFixture {
-            translationStatus = "翻譯語言：en-US → 繁體中文 · Apple 系統翻譯（即時）"
+            translationStatus = "翻譯 Translation: en-US → 繁體中文 · Apple（即時 live）"
             statusMessage = "隔離 UI 測試：音訊、模型與全域快捷鍵停用。請使用 /Applications/FlowTranslate.app 操作正式功能。"
             if AppEnvironment.fixtureScenario == "summary" {
                 summaryText = String(repeating: "會議摘要 Meeting summary — decisions and follow-up actions.\n", count: 20)
@@ -927,15 +948,13 @@ final class CaptureViewModel: ObservableObject {
         register("overlay.pin", keyCode: kVK_ANSI_P, label: "⌃⌥P") { [weak self] in
             Task { @MainActor in self?.overlay.togglePin() }
         }
-        // ⌃⌥Space is registered from `applySettings`, not here: it is the one
-        // shortcut with a switch, and a Carbon hot key holds the combination for
-        // the whole process. Registering it unconditionally and checking the
-        // setting on dispatch meant switching it off still swallowed ⌃⌥Space in
-        // every other application — the switch changed nothing a user could
-        // observe except that nothing happened.
+        // ⌃⌥Space is the one shortcut with a switch, so `applySettings` registers it
+        // too. Checking the setting on dispatch is not enough: a Carbon hot key
+        // swallows the combination in every other application while it is registered.
         applyDictationHotkey()
         if !failed.isEmpty {
-            statusMessage = "快捷鍵無法註冊：\(failed.joined(separator: ", ")) · 請關閉其他 FlowTranslate 副本或占用這些按鍵的 App，再重新啟動。"
+            statusMessage = .problem("快捷鍵 Shortcuts \(failed.joined(separator: " ")) 已被占用，請關閉使用它們的 App 再重新啟動 "
+                + "are taken by another app. Close it, then relaunch.")
         }
     }
 
@@ -981,19 +1000,17 @@ final class CaptureViewModel: ObservableObject {
         }
         guard !didReportHotkeyConflict else { return }
         didReportHotkeyConflict = true
-        statusMessage = "⌃⌥Space 已被其他程式佔用，口述快捷鍵無法註冊"
-            + " — ⌃⌥Space is taken by another app"
+        statusMessage = .problem("⌃⌥Space 已被其他 App 占用，口述快捷鍵無法使用 ⌃⌥Space is taken by another app")
     }
 
     /// Turn the ⌃⌥Space hotkey on or off, asking for what it needs **on the way
     /// on**.
     ///
-    /// The same shape as `toggleMic` and `toggleSystem`: the user presses the
-    /// control, the control checks what it needs, and a missing permission is
-    /// asked for there and then. Bound to the switch rather than reached from
-    /// `applySettings`, because only a press is a moment the user is expecting to
-    /// be asked — `applySettings` also runs at launch and on every unrelated
-    /// settings write.
+    /// The same shape as `toggleSource`: the user presses the control, the control
+    /// checks what it needs, and a missing permission is asked for there and then.
+    /// Bound to the switch rather than reached from `applySettings`, because only a
+    /// press is a moment the user is expecting to be asked — `applySettings` also
+    /// runs at launch and on every unrelated settings write.
     ///
     /// Asked here rather than at the first ⌃⌥Space because that key is pressed
     /// from *another* application, with this one in the background: TCC's dialog
@@ -1005,7 +1022,8 @@ final class CaptureViewModel: ObservableObject {
         guard on else { return }
         Permissions.requestAccessibilityOnce()
         if !Permissions.accessibilityAuthorized {
-            statusMessage = "口述插入游標需要「輔助使用」權限 Accessibility required"
+            statusMessage = .problem("口述插入游標需要「輔助使用」權限，開啟後若仍無效請重新啟動 App "
+                + "Accessibility required. Relaunch if it still does not work.")
             statusAction = .accessibility
         }
     }
@@ -1038,11 +1056,6 @@ final class CaptureViewModel: ObservableObject {
     private func applySettings() {
         guard !AppEnvironment.isUIFixture else { return }
         echoLock.withLock { micSuppressionEnabled = settings.suppressMicDuringSystemAudio }
-        translation.enabled = settings.needsTranslation
-        // "auto" first-caption → let the translator auto-detect the source.
-        translation.sourceLanguage = settings.firstLanguage == "auto"
-            ? "" : String(settings.firstLanguage.prefix(2))
-        translation.targetLanguage = settings.secondLanguage.rawValue
         // Push the live input-gain config so a quiet source is boosted before ASR.
         router.setGain(
             system: GainConfig(
@@ -1086,34 +1099,43 @@ final class CaptureViewModel: ObservableObject {
               !audioSourcesLocked else { return }
         let language = settings.firstLanguage
         let tier = settings.asrTier
-        let selection = "\(language)|\(tier)"
+        let speakers = settings.diarizationEnabled
+        let selection = "\(language)|\(tier)|\(speakers)"
         guard refresh || captionWarmSelection != selection else { return }
         captionWarmSelection = selection
-        let accepted = asr.prewarmCachedVariant(language: language, tier: tier)
+        let accepted = asr.prewarmCachedVariant(language: language, tier: tier, speakers: speakers)
         captionPrewarmInProgress = accepted && !asr.isWarm && asr.modelLoadFailure == nil
     }
 
     /// After the first-caption language or ASR tier changes, tell the user right
-    /// away when the newly selected variant isn't on disk (the next Start would
-    /// otherwise hit a surprise ~600 MB download with no forewarning).
+    /// away when the newly selected variant isn't on disk, or the next Start would
+    /// begin with a surprise download.
     private func warnIfSelectedVariantMissing() {
         let key = "\(settings.firstLanguage)|\(settings.asrTier)"
         guard key != lastVariantKey else { return }
         let isFirstCheck = lastVariantKey.isEmpty
         lastVariantKey = key
+        clearMissingVariantNote()
+        // The dialog may still be waiting behind Settings, with the old selection in its list.
+        showModelDownloadPrompt = false
         // Launch-time presence is handled by `preflightModels()`; only warn on
         // an actual change made from Settings while idle.
         guard !isFirstCheck, asrState == .idle,
               !NemotronStreamingService.variantPresent(
                   language: settings.firstLanguage, tier: settings.asrTier)
         else { return }
-        // Say WHICH combination is missing: every latency tier is a separate
-        // ~600 MB model file, and Latin vs. multilingual are separate sets again,
-        // so "the model for this language" alone reads as a bug when the tier is
-        // what actually changed.
-        modelStatus = "「\(settings.firstLanguage) · \(settings.asrTier)」的辨識模型尚未下載（約 600 MB）"
-            + "— 每個語言與延遲檔位各是一份模型。下次「開始」會自動下載，或關閉設定後於提示中先下載"
-        showModelDownloadPrompt = true
+        // Say WHICH combination is missing: "the model for this language" alone reads as
+        // a bug when the tier is what changed.
+        missingVariantNote = .problem("「\(settings.firstLanguage) · \(settings.asrTier)」的語音模型尚未下載 This speech model is not downloaded yet")
+        modelStatus = missingVariantNote
+        offerModelDownload()
+    }
+
+    private var missingVariantNote: StatusLine = ""
+
+    /// Once that model is here, or another one is picked.
+    private func clearMissingVariantNote() {
+        if modelStatus == missingVariantNote { modelStatus = "" }
     }
 
     /// Pick the translation backend for the current language pair and update the
@@ -1123,15 +1145,17 @@ final class CaptureViewModel: ObservableObject {
     private func updateTranslationAvailability() async {
         let tgtName = settings.secondLanguage.displayName
 
-        // Off vs. same-language: distinct, clear messages (was a confusing "關閉").
+        // Off vs. same-language: distinct, clear messages.
         guard settings.secondCaptionEnabled else {
-            translationMethod = .none; translation.enabled = false; await releaseQwen()
-            translationStatus = "翻譯語言：已關閉"
+            translationMethod = .none; setTranslationRoute(nil)
+            translationStatus = "翻譯 Translation: 關閉 Off"
+            await releaseQwenAfterTranslation()
             return
         }
         guard settings.needsTranslation else {
-            translationMethod = .none; translation.enabled = false; await releaseQwen()
-            translationStatus = "翻譯語言：來源與目標同為「\(tgtName)」，無需翻譯（請改選不同的目標語言）"
+            translationMethod = .none; setTranslationRoute(nil)
+            translationStatus = "原文已是\(tgtName)，不需翻譯 The speech is already in the target language"
+            await releaseQwenAfterTranslation()
             return
         }
 
@@ -1141,46 +1165,48 @@ final class CaptureViewModel: ObservableObject {
         // language the engine setting decides: `.qwen` forces the Qwen model;
         // `.system` uses Apple when it supports the pair (covers most languages
         // on macOS 26), else falls back to Qwen.
-        let srcName: String
-        let useQwen: Bool
-        if settings.firstLanguage == "auto" {
-            srcName = "自動偵測"
-            useQwen = true
-        } else if settings.translationEngine == .qwen {
-            srcName = settings.firstLanguage
-            useQwen = true
-        } else {
-            srcName = settings.firstLanguage
-            let source = Locale.Language(identifier: String(settings.firstLanguage.prefix(2)))
-            let target = Locale.Language(identifier: settings.secondLanguage.rawValue)
-            useQwen = await LanguageAvailability().status(from: source, to: target) == .unsupported
+        let srcName = settings.firstLanguage == "auto" ? "自動 Auto" : settings.firstLanguage
+        var route: TranslationRoute?
+        if settings.firstLanguage != "auto", settings.translationEngine != .qwen {
+            route = await .resolve(source: String(settings.firstLanguage.prefix(2)),
+                                   target: settings.secondLanguage.rawValue)
+            // Newer settings have started their own lookup.
+            guard !Task.isCancelled else { return }
         }
 
-        if !useQwen {
+        if let route {
             translationMethod = .apple
-            translation.enabled = true
-            await releaseQwen()
-            translationStatus = "翻譯語言：\(srcName) → \(tgtName) · Apple 系統翻譯（即時）"
+            setTranslationRoute(route)
+            let pace = route.live == nil ? "說完一句後 after each sentence" : "即時 live"
+            translationStatus = "翻譯 Translation: \(srcName) → \(tgtName) · Apple（\(pace)）"
+            await releaseQwenAfterTranslation()
             return
         }
 
         // On-device Qwen model. Selected now, but loaded into memory LAZILY — only
         // when the first sentence actually needs translating (files are fetched to
         // disk at meeting Start). Never loaded at app launch / while idle.
-        translation.enabled = false
+        setTranslationRoute(nil)
         translationMethod = .mlx
-        let engineNote = settings.translationEngine == .qwen && settings.firstLanguage != "auto"
-            ? "（手動指定）" : ""
-        translationStatus = qwenHost.isLoaded
-            ? "翻譯語言：\(srcName) → \(tgtName) · Qwen 模型翻譯\(engineNote)（已載入）"
-            : "翻譯語言：\(srcName) → \(tgtName) · Qwen 模型翻譯\(engineNote)（首次翻譯時載入）"
+        translationStatus = "翻譯 Translation: \(srcName) → \(tgtName) · Qwen（說完一句後 after each sentence）"
+    }
+
+    private func setTranslationRoute(_ route: TranslationRoute?) {
+        guard route != translation.route else { return }
+        translation.setRoute(route)
+        // The old models will not answer what they were asked.
+        resetInterimTranslationPipeline()
+        guard let route else { return }
+        let models = "live \(route.live?.rawValue ?? "none"), finished \(route.final.rawValue)"
+        Self.log.notice("Apple translation \(route.source, privacy: .public) to \(route.target, privacy: .public): \(models, privacy: .public)")
     }
 
     /// Route one finalized sentence to the active translation backend.
-    private func translateSentence(id: UUID, text: String) {
+    private func translateSentence(id: UUID, text: String, liveIsTooLong: Bool) {
         switch translationMethod {
         case .apple:
-            translation.translate(id: id, text: text)
+            awaitingApple[id] = AppleRequest(liveIsTooLong: liveIsTooLong)
+            translation.translateSentence(id: id, text: text)
         case .mlx:
             // Don't start new GPU generations once the meeting is stopping — a late
             // one could run while the model is being unloaded (clearCache crash) or
@@ -1191,7 +1217,7 @@ final class CaptureViewModel: ObservableObject {
             // still recorded as context for the following sentences.
             if let instant = InstantPhraseTranslations.lookup(text, target: settings.secondLanguage) {
                 mlxContext.append(id: id, source: text)
-                applyTranslation(id: id, chinese: instant)
+                applyTranslation(id: id, chinese: instant, stage: .final)
                 return
             }
             // Record the sentence for future context, enqueue it, and bound the
@@ -1201,6 +1227,8 @@ final class CaptureViewModel: ObservableObject {
             if mlxQueue.count > mlxQueueLimit {
                 mlxQueue.removeFirst(mlxQueue.count - mlxQueueLimit)
             }
+            // A viewer waits for this. Nobody waits for the repair.
+            inflightCorrection?.cancel()
             pumpMLXQueue()
         case .none:
             break
@@ -1217,7 +1245,7 @@ final class CaptureViewModel: ObservableObject {
         let next = mlxQueue.removeFirst()
         mlxRunning = true
         let target = settings.secondLanguage                   // the selected language
-        let srcName = settings.firstLanguage == "auto" ? "自動偵測" : settings.firstLanguage
+        let srcName = settings.firstLanguage == "auto" ? "自動 Auto" : settings.firstLanguage
         let tgtName = settings.secondLanguage.displayName
         // Context = the sentences BEFORE this one (with any translations that have
         // already come back). Taken at dequeue time so it's as complete as possible.
@@ -1244,7 +1272,7 @@ final class CaptureViewModel: ObservableObject {
             guard !Task.isCancelled else { return }
             guard let translated = await self.mlxTranslator.translate(
                 next.text, target: target, context: context) else { return }
-            self.applyTranslation(id: next.id, chinese: translated)
+            self.applyTranslation(id: next.id, chinese: translated, stage: .final)
         }
         inflightTranslations[next.id] = task
     }
@@ -1276,7 +1304,7 @@ final class CaptureViewModel: ObservableObject {
         // The surrounding lines carry the recurring names this sentence may
         // repeat. Corrections lag the live captions, so these are usually the
         // sentences AFTER it — later context is just as good for a proper noun.
-        let context = lines.suffix(3).filter { $0.id != next.id }.map(\.english)
+        let context = lines.suffix(6).filter { $0.id != next.id }.map(\.english)
         inflightCorrection = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -1284,15 +1312,19 @@ final class CaptureViewModel: ObservableObject {
                 self.correctionRunning = false
                 self.pumpCorrectionQueue()
             }
-            guard !Task.isCancelled else { return }
             // Never WAIT for the model here. Correction is the low-priority track: if the
             // model isn't resident it starts the load and skips this sentence,
             // and the next one lands once it's warm.
             guard self.qwenReadyForCorrection() else { return }
-            guard let repaired = await self.corrector.correct(
-                next.text, context: context) else { return }
-            guard !Task.isCancelled else { return }
-            self.applyCorrection(id: next.id, corrected: repaired)
+            let repaired = Task.isCancelled ? nil : await self.corrector.correct(next.text, context: context)
+            guard !Task.isCancelled else {
+                // A translation took the model over, so this repair tries again later.
+                if self.acceptingCorrections, self.settings.transcriptCorrectionEnabled {
+                    self.correctionQueue.insert(next, at: 0)
+                }
+                return
+            }
+            if let repaired { self.applyCorrection(id: next.id, corrected: repaired) }
         }
     }
 
@@ -1328,212 +1360,114 @@ final class CaptureViewModel: ObservableObject {
     // MARK: - ASR events
 
     private func handle(_ event: TranscriptEvent) {
+        if asrState == .loading { earlyEvents.append(event); return }
         // Drop events that arrive after the meeting ended (the pipeline's trailing
         // finalize can land late) so they can't repopulate the UI or write into an
         // already-ended session. `.warming` still accepts: buffered audio replays
         // while the model finishes loading.
         guard asrState.isMeetingActive else { return }
         switch event {
-        case .interim(let text, let source, let at, let utteranceId):
-            handleInterim(text: text, source: source, at: at, utteranceId: utteranceId)
-        case .previewFinal(let segment):
-            guard let id = segment.utteranceId else { return }
-            let text = TraditionalChineseGuard.normalizingScript(cleaner.cleanup(segment.text))
-            if utteranceIds[segment.source] != id, !text.isEmpty,
-               (lastInterimAudioTime[segment.source] ?? -.infinity) <= segment.utteranceEndTime {
-                // A short reply may have its first usable text only at decoder
-                // finalization. It still appears before speaker analysis.
-                handleInterim(text: text, source: segment.source, at: segment.utteranceEndTime,
-                              utteranceId: id)
-            }
-            if overlay.model.band.line(for: id) != nil {
-                overlay.model.previewOriginalFinal(utteranceId: id, text: text,
-                                                   expectsTranslation: settings.needsTranslation)
-            }
+        case .interim(let text, let source, _, let id):
+            handleInterim(id: id, text: text, source: source)
         case .finalized(let segment):
             handleFinalized(segment)
-        case .finalizedGroups(let segments):
-            for segment in segments { handleFinalized(segment) }
+        case .speaker(let id, let label, let source):
+            handleSpeaker(id: id, label: label, source: source)
+        case .paused(let source):
+            let next = interimArbiter.end(source, at: Date().timeIntervalSinceReferenceDate)
+            promoteNextInterim(next)
         }
     }
 
-    /// Live partial. Both sources record their partial; only the arbiter's owner
+    /// Live and finished text go through the same cleanup, or words would move when a
+    /// sentence ends. The model has one Mandarin tag and writes Simplified, so the script
+    /// is part of it.
+    private func cleaned(_ text: String) -> String {
+        TraditionalChineseGuard.normalizingScript(cleaner.cleanup(text))
+    }
+
+    /// Live text. Both sources record theirs; only the arbiter's owner
     /// drives the displayed interim (main window + overlay slot).
-    private func handleInterim(text: String, source: AudioSourceType, at: TimeInterval,
-                               utteranceId: UUID?) {
-        // The audio time this partial covers, kept so a *late* finalize can tell
-        // whether the partial on screen still belongs to it. Same clock as
-        // `ASRSegment.endTime` — both are the capture chunk's timestamp.
-        lastInterimAudioTime[source] = at
-        let now = Date().timeIntervalSinceReferenceDate
-        // Same script normalization the finalize path does, and for the same
-        // reason — done here so every consumer below sees one form of the text.
-        //
-        // Only `handleFinalized` had it, and the model has exactly one Mandarin
-        // tag (`zh-CN`, writing Simplified), so selecting 中文 gave a live caption
-        // in Simplified that flipped to Traditional the instant the sentence
-        // ended. Nothing downstream could compensate: `sourceIsTraditionalChinese`
-        // is true for any `zh` prefix, so `needsTranslation` is false and there is
-        // no second caption to carry the Traditional text either.
-        //
-        // Cheap enough for the partial rate: the detector skips any scalar outside
-        // the Han range before it asks ICU anything, and caches per character.
-        let text = TraditionalChineseGuard.normalizingScript(text)
-        interimBySource[source] = text
-        let id = utteranceId ?? utteranceIds[source] ?? UUID()
-        let isNewUtterance = utteranceIds[source] != id
-        utteranceIds[source] = id
+    private func handleInterim(id: UUID, text: String, source: AudioSourceType) {
+        let text = cleaned(text)
+        guard !text.isEmpty else { return }
+        openSentences[source] = (id, text)
+        guard interimArbiter.interim(from: source, at: Date().timeIntervalSinceReferenceDate) == source else { return }
+        showLive(id: id, text: text, source: source)
+    }
 
-        let owner = interimArbiter.interim(from: source, at: now)
-        guard owner == source else { return }   // background source: recorded only
-
-        if isNewUtterance || currentInterimSource != source {
-            // New utterance (or the display switched source) → cancel the old
-            // sentence's in-flight live translation entirely. A late result
-            // keyed to the previous `currentInterimId` must not pass the gate
-            // and land (via the NEW utterance id) on the new overlay slot.
-            resetInterimTranslationPipeline()
-        }
+    private func showLive(id: UUID, text: String, source: AudioSourceType) {
+        // A late live translation of the sentence before must not land on this one.
+        if liveSentence != id { resetInterimTranslationPipeline() }
+        liveSentence = id
         interimText = text
         currentInterimSource = source
-        // A new sentence started after a finalize → drop the stale interim
-        // translation.
-        if currentOverlayId != nil { interimChinese = "" }
-        currentOverlayId = nil
-
-        if let uid = utteranceIds[source] {
-            overlay.model.applyInterim(
-                utteranceId: uid, source: source, english: text,
-                chinese: interimZhStable.displayed.isEmpty ? nil : interimZhStable.displayed,
-                expectsTranslation: settings.needsTranslation)
-        }
+        overlay.model.applyInterim(
+            id: id, source: source, english: text,
+            chinese: interimChinese,
+            expectsTranslation: settings.needsTranslation)
         scheduleInterimTranslation(text)
     }
 
-    /// One finalized ASR utterance stays one bilingual paragraph, from partial
-    /// through persistence and roll-up. Splitting it at punctuation used to evict
-    /// the start of a multi-sentence paragraph and translate every piece again.
+    /// One finished sentence. It keeps the id of its live text, so every view
+    /// updates the line in place.
     private func handleFinalized(_ segment: ASRSegment) {
-        let now = Date().timeIntervalSinceReferenceDate
-        let source = segment.source
-        let activeUtterance = utteranceIds[source]
-        // Whether the partial currently on screen is *this* segment's, or already
-        // belongs to the sentence after it. See `lastInterimAudioTime`.
-        let partialIsNewer = segment.position == .earlierGroup
-            || (segment.utteranceId != nil && activeUtterance != nil
-                && segment.utteranceId != activeUtterance)
-            || (lastInterimAudioTime[source] ?? -.infinity) > segment.utteranceEndTime
-        let uttId = partialIsNewer ? nil : activeUtterance
-        if !partialIsNewer {
-            utteranceIds[source] = nil
-            interimBySource[source] = nil
-            lastInterimAudioTime[source] = nil
-        }
-        // A segment that no longer owns the live line is history, not the thing
-        // being displayed — so it must not take the interim's slot or blank the
-        // translation being shown for the sentence still in progress.
-        let wasDisplayed = !partialIsNewer && interimArbiter.current == source
-        // The arbiter is told the source stopped only when it actually did. A
-        // source still emitting partials for the next sentence has not finished
-        // speaking, and handing the live line to the other source here made the
-        // caption flip mid-utterance.
-        let nextOwner = partialIsNewer ? interimArbiter.current : interimArbiter.end(source, at: now)
-
         // No active session (extreme timing edge) → nothing to attribute the
         // segment to; never invent a random session id (FR-008 integrity).
         guard let session = currentSession else { return }
-        // Keep the whole cleaned paragraph, including its original punctuation
-        // and spacing. The splitter is only a usability check for filler-only /
-        // punctuation-only output; it no longer changes the display unit.
-        let recognized = TraditionalChineseGuard.normalizingScript(cleaner.cleanup(segment.text))
+        let id = segment.id, source = segment.source
+        if openSentences[source]?.id == id { openSentences[source] = nil }
+        let recognized = cleaned(segment.text)
+        var provisional: String?, liveIsTooLong = false
+        if liveSentence == id {
+            provisional = interimChinese.isEmpty ? nil : interimChinese
+            liveIsTooLong = sentInterimText.count > recognized.count
+            clearDisplayedInterim()
+        }
         guard !SentenceSplitter.split(recognized).isEmpty else {
             // Nothing usable — pure filler, or punctuation the recognizer emitted
-            // with no words behind it. Clear the displayed interim AND the band
-            // slot; otherwise a caret line would linger forever.
-            if wasDisplayed { clearDisplayedInterim() }
-            if let uttId { overlay.model.applyDiscard(utteranceId: uttId) }
-            promoteNextInterim(nextOwner)
+            // with no words behind it. Otherwise a caret line would linger forever.
+            overlay.model.applyDiscard(id: id)
             return
         }
 
-        let provisional = wasDisplayed && segment.position == .whole && !interimChinese.isEmpty
-            ? interimChinese : nil
-        let displayId = segment.utteranceId ?? (segment.position == .earlierGroup ? activeUtterance : uttId)
-        let displayed = displayId.flatMap { overlay.model.band.line(for: $0) }
-        let expiredPreview = displayed == nil
-            && displayId.map { overlay.model.band.hasPresented($0) } == true
-        let hasReadRows = displayed.map {
-            $0.id != overlay.model.band.slot?.id || $0.originalRows.rows.count > 1
-        } ?? false
-        let keepsGroupedPreview = hasReadRows && segment.position != .whole
-        if wasDisplayed {
-            clearDisplayedInterim()
-            // A full-utterance partial translation cannot be attached to just
-            // the last speaker's words. Retire that partial before committing.
-            if segment.position == .lastGroup, !keepsGroupedPreview, let uttId {
-                overlay.model.applyDiscard(utteranceId: uttId)
-            }
-        }
-        let speaker = speakerName(for: segment.speakerLabel, source: source)
-        let retainedId = segment.position == .whole && displayed != nil ? displayId : nil
-        let id = retainedId ?? (wasDisplayed ? uttId : nil) ?? UUID()
         lines.append(CaptionLine(id: id, english: recognized, chinese: provisional,
-                                 source: source, timestamp: Date(), speakerLabel: speaker?.full))
+                                 source: source, timestamp: Date()))
         store.append(TranscriptSegment(
             id: id, sessionId: session.id, index: segmentIndex,
             startTime: segment.startTime, endTime: segment.endTime,
-            source: source, speakerLabel: speaker?.full, sourceText: recognized))
+            source: source, sourceText: recognized))
         segmentIndex += 1
-        if lines.count > 500 { lines.removeFirst(lines.count - 500) }
-        if wasDisplayed || overlay.model.band.slot?.isFinal != false { currentOverlayId = id }
-
-        // Install the key before an exact cached translation or instant phrase
-        // can synchronously return. The same identity now owns the whole text.
-        if !expiredPreview {
-            if keepsGroupedPreview, let displayId {
-                overlay.model.addPresentedSpeakerGroup(
-                    utteranceId: displayId, key: id, original: recognized,
-                    speaker: speaker?.full, isLast: segment.position == .lastGroup)
-            } else {
-                overlay.model.applyCommit(
-                    utteranceId: retainedId ?? (wasDisplayed ? uttId : nil), source: source,
-                    sentences: [(key: id, english: recognized)],
-                    expectsTranslation: settings.needsTranslation, speakerLabel: speaker?.full,
-                    provisional: provisional.map { [id: $0] } ?? [:])
-            }
-        }
-        translateSentence(id: id, text: recognized)
+        let dropped = follow.lineAdded(total: lines.count)
+        if dropped > 0 { lines.removeFirst(dropped) }
+        // Before translating: a cached translation or an instant phrase returns at once.
+        overlay.model.applyCommit(id: id, source: source, english: recognized,
+                                  expectsTranslation: settings.needsTranslation)
+        translateSentence(id: id, text: recognized, liveIsTooLong: liveIsTooLong)
         enqueueCorrection(id: id, text: recognized)
+    }
 
-        promoteNextInterim(nextOwner)
+    /// The name arrives after the sentence, in the space every line keeps for it.
+    private func handleSpeaker(id: UUID, label: String, source: AudioSourceType) {
+        guard let name = speakerName(for: label, source: source)?.full else { return }
+        if let i = lines.lastIndex(where: { $0.id == id }) { lines[i].speakerLabel = name }
+        store.updateSpeaker(segmentId: id, label: name)
+        overlay.model.applySpeaker(id: id, label: name)
     }
 
     /// Clear the displayed interim line (main window) and its translation state.
     private func clearDisplayedInterim() {
         resetInterimTranslationPipeline()
+        liveSentence = nil
         interimText = ""
     }
 
-    /// After the displayed source's utterance ended, hand the interim line to the
-    /// other source if it has been talking (its partials were recorded but not
-    /// displayed) — so its sentence-in-progress appears instead of a blank line.
+    /// After the displayed source fell silent, hand the live line to the other
+    /// source if it has been talking (its words were recorded but not displayed),
+    /// so its sentence-in-progress appears instead of a blank line.
     private func promoteNextInterim(_ owner: AudioSourceType?) {
-        // A BACKGROUND source finalizing returns the unchanged current owner —
-        // that is "keep going", not a hand-over: never reset the live pipeline
-        // of the sentence still being displayed.
-        guard let owner, owner != currentInterimSource || interimText.isEmpty,
-              let text = interimBySource[owner], !text.isEmpty else { return }
-        if utteranceIds[owner] == nil { utteranceIds[owner] = UUID() }
-        resetInterimTranslationPipeline()
-        interimText = text
-        currentInterimSource = owner
-        currentOverlayId = nil
-        if let uid = utteranceIds[owner] {
-            overlay.model.applyInterim(
-                utteranceId: uid, source: owner, english: text, chinese: nil,
-                expectsTranslation: settings.needsTranslation)
-        }
-        scheduleInterimTranslation(text)
+        guard let owner, let open = openSentences[owner], open.id != liveSentence else { return }
+        showLive(id: open.id, text: open.text, source: owner)
     }
 
     /// Reset every piece of in-flight live-translation state for the displayed
@@ -1543,48 +1477,64 @@ final class CaptureViewModel: ObservableObject {
     private func resetInterimTranslationPipeline() {
         interimThrottleTask?.cancel(); interimThrottleTask = nil
         currentInterimId = nil
+        sentInterimText = ""
         pendingInterimText = nil
         interimInFlight = false
         interimZhStable.reset()
         interimChinese = ""
     }
 
-    // (The old full-mirror `syncOverlay()` is gone: the overlay is now driven by
-    // discrete band events — applyInterim / applyCommit / applyTranslation — so
-    // SwiftUI diffs one line instead of re-evaluating the whole caption stack.)
+    /// How long a finished sentence waits for its accurate translation before the draft is shown.
+    private static let draftDeadline = Duration.seconds(2.5)
 
-    private func applyTranslation(id: UUID, chinese: String) {
-        // Live (interim) translation for the sentence still being spoken.
-        if id == currentInterimId, currentOverlayId == nil {
-            // Main window shows the raw live translation (scrolling transcript
-            // context tolerates rewrites)…
-            interimChinese = chinese
+    private func applyTranslation(id: UUID, chinese: String, stage: TranslationService.Stage) {
+        if stage == .live {
+            guard id == currentInterimId, let liveSentence else { return }
             interimInFlight = false
-            // …but the floating overlay gets the prefix-STABLE text: it only ever
-            // extends, so the second caption never rewrites its head mid-sentence.
-            let stable = interimZhStable.update(candidate: chinese)
-            if !stable.isEmpty, let uid = utteranceIds[currentInterimSource] {
-                overlay.model.applyInterimTranslation(utteranceId: uid, text: stable)
+            let shown = interimZhStable.update(candidate: chinese, at: Date().timeIntervalSinceReferenceDate)
+            if shown != interimChinese {
+                interimChinese = shown
+                overlay.model.applyInterimTranslation(id: liveSentence, text: shown)
             }
             tryFireInterim()   // send the next pending interim, if any
             return
         }
-        // A late interim result that arrived after the sentence finalized.
-        if id == currentInterimId {
-            interimInFlight = false
+        // Drafts too, so that Stop or Quit loses nothing.
+        store.updateTranslation(segmentId: id, translated: chinese)
+        guard stage == .final else {
+            guard let request = awaitingApple[id], !request.liveIsTooLong else {
+                return showDraft(id: id, chinese: chinese)
+            }
+            // The accurate text gets a moment, so that the wording changes once and not twice.
+            Task { [weak self] in
+                try? await Task.sleep(until: request.asked + Self.draftDeadline, clock: .continuous)
+                guard let self, self.awaitingApple[id] != nil else { return }
+                self.showDraft(id: id, chinese: chinese)
+            }
+            return
         }
-        // Finalized line translation.
-        if let i = lines.firstIndex(where: { $0.id == id }) {
-            lines[i].chinese = chinese
-        }
+        let request = awaitingApple.removeValue(forKey: id)
         // Back-fill the bilingual context so the NEXT Qwen translation sees this
         // source→translation pair (no-op for Apple-translated / evicted lines).
         mlxContext.setTranslation(chinese, for: id)
-        store.updateTranslation(segmentId: id, translated: chinese)
-        // The band routes by translation key (slot or history; no-op if evicted).
-        if asrState.isMeetingActive || overlay.model.band.hasContent {
-            overlay.model.applyTranslation(key: id, text: chinese)
-        }
+        if let i = lines.lastIndex(where: { $0.id == id }) { lines[i].chinese = chinese }
+        // By now the draft on the overlay has been read. Only the transcript still improves.
+        if let request, request.draftIsShown, request.asked.duration(to: .now) > Self.draftDeadline { return }
+        overlay.model.applyTranslation(id: id, text: chinese)
+    }
+
+    private func showDraft(id: UUID, chinese: String) {
+        awaitingApple[id]?.draftIsShown = true
+        if let i = lines.lastIndex(where: { $0.id == id }) { lines[i].chinese = chinese }
+        overlay.model.applyTranslation(id: id, text: chinese)
+    }
+
+    private func translationFailed(id: UUID) {
+        awaitingApple[id] = nil
+        guard id == currentInterimId else { return }
+        interimInFlight = false
+        sentInterimText = ""
+        tryFireInterim()
     }
 
     /// Translate the in-progress (interim) sentence so the second caption updates
@@ -1593,13 +1543,14 @@ final class CaptureViewModel: ObservableObject {
     /// translation is never stuck behind a backlog of interim ones.
     private func scheduleInterimTranslation(_ text: String) {
         // Live interim translation is Apple-only (the model is too slow per word).
-        guard translationMethod == .apple, settings.needsTranslation else { return }
+        guard translationMethod == .apple, let text = PrefixStableText.settledSource(text),
+              text != sentInterimText else { return }
         pendingInterimText = text
         tryFireInterim()
     }
 
     private func tryFireInterim() {
-        guard !interimInFlight, currentOverlayId == nil, let text = pendingInterimText else { return }
+        guard !interimInFlight, let text = pendingInterimText else { return }
         let elapsed = Date().timeIntervalSince(lastInterimTranslateAt)
         if elapsed >= interimTranslateInterval {
             fireInterim(text)
@@ -1615,39 +1566,60 @@ final class CaptureViewModel: ObservableObject {
     }
 
     private func fireInterim(_ text: String) {
+        let id = UUID()
+        guard translation.translateLive(id: id, text: text) else { return }
         pendingInterimText = nil
+        sentInterimText = text
         interimInFlight = true
         lastInterimTranslateAt = Date()
-        let id = UUID()
         currentInterimId = id
-        translation.translate(id: id, text: text)
     }
 
     /// Clear all live-caption / live-translation bookkeeping.
     private func resetLiveCaptionState() {
-        currentOverlayId = nil
-        currentInterimId = nil
-        pendingInterimText = nil
-        interimThrottleTask?.cancel()
-        interimThrottleTask = nil
-        interimInFlight = false
+        resetInterimTranslationPipeline()
+        liveSentence = nil
         lastInterimTranslateAt = .distantPast
-        interimChinese = ""
-        interimBySource = [:]
-        utteranceIds = [:]
-        lastInterimAudioTime = [:]
+        openSentences = [:]
         speakerNamer.reset()
         interimArbiter.reset()
-        interimZhStable.reset()
+        // Someone who goes on talking can leave their live text unchanged for two updates.
+        // A pause hands the line over at once.
+        let update = Double(NemotronStreamingService.chunkMs(for: settings.asrTier)) / 1_000
+        interimArbiter.holdInterval = max(2, update * 2.5)
         mlxContext.reset()
         mlxQueue.removeAll()
     }
 
     // MARK: - Recognition / meeting lifecycle
 
-    /// A cold native load may exceed the short audio buffer: wait for readiness.
-    private static let warmingMessage = "本機 ASR 準備中…請等候辨識就緒再說話；可按「結束」取消"
-    private static let listeningMessage = "辨識中 Listening"
+    @Published private(set) var modelStage = ModelStage.idle
+
+    /// Why captions are waiting, or what goes on behind them. Empty when there is nothing to say.
+    var modelStageNote: String {
+        switch modelStage {
+        case .idle, .ready: ""
+        case .waiting:
+            "等待上一個模型編譯完成，最多約 20 秒 Waiting for the previous model to finish, up to 20 s"
+        case .preparing:
+            "首次啟動或 macOS 更新後準備語音模型，約 5 秒 Preparing the speech model after an update, about 5 s"
+        case .loading: "載入語音模型 Loading speech model"
+        case .optimizing: "背景最佳化中，不影響使用 Optimizing in the background"
+        }
+    }
+
+    /// The recognizer keeps 30 s of audio, longer than any of these waits.
+    private static let talkAlready = "可以開始說話，字幕隨後補上 You can talk already, captions will follow"
+    private var warmingMessage: String { modelStageNote + " · " + Self.talkAlready }
+    private static let listeningMessage = "聆聽中 Listening"
+    /// The last status line about the model. Only that one may be replaced by the
+    /// next, so a message about a missing source stays readable.
+    private var shownModelMessage = ""
+
+    private func updateModelMessage(_ text: String) {
+        if statusMessage.text == shownModelMessage { statusMessage = "\(text)" }
+        shownModelMessage = text
+    }
 
     var captionModelLoadFailed: Bool { asrState == .warming && asr.modelLoadFailure != nil }
 
@@ -1655,20 +1627,31 @@ final class CaptureViewModel: ObservableObject {
     /// of obsolete loads. A failed load must not report Listening.
     private func refreshWarmingState() {
         switch asrState {
+        case .warming where isStopping:
+            guard isCatchingUp, asr.modelLoadFailure == nil else { return }
+            let next = asr.isWarm ? "正在辨識剛才說的話 Transcribing what was said"
+                : modelStageNote + " · 完成後辨識剛才說的話 What was said is transcribed next"
+            statusMessage = "\(next)"
+            overlay.model.warmingNote = next
         case .warming:
             if asr.isWarm {
                 asrState = .listening
-                statusMessage = Self.listeningMessage
+                updateModelMessage(Self.listeningMessage)
             } else if let failure = asr.modelLoadFailure {
-                statusMessage = "模型載入失敗：\(failure)。可按「結束」後重新開始。"
+                Self.log.error("speech model load failed: \(failure, privacy: .public)")
+                statusMessage = .problem("語音模型載入失敗，請按「結束」再開始 The speech model did not load. Press Stop, then Start.")
+                closeSources()
                 overlay.model.listenState = .failed
+            } else {
+                updateModelMessage(warmingMessage)
+                overlay.model.warmingNote = modelStageNote + "\n" + Self.talkAlready
             }
         case .listening:
             if !asr.isWarm {
                 // A later load (e.g. the second audio source's pipeline) — show
                 // the honest warming state again; its audio is buffered meanwhile.
                 asrState = .warming
-                statusMessage = Self.warmingMessage
+                updateModelMessage(warmingMessage)
             }
         case .idle, .loading:
             break
@@ -1680,34 +1663,30 @@ final class CaptureViewModel: ObservableObject {
     private func composeLoadingStatus() {
         guard asrState == .loading else { return }
         var parts: [String] = []
-        if let a = asrDownloadPct { parts.append("ASR \(a)%") }
-        if let d = diarDownloadPct, d < 100 { parts.append("講者模型 \(d)%") }
-        if let q = qwenDownloadPct, q < 100 { parts.append("Qwen 背景下載 \(q)%") }
-        statusMessage = parts.isEmpty ? "準備模型… Preparing models"
-                                      : "準備模型：" + parts.joined(separator: " · ")
+        if let a = asrDownloadPct { parts.append("語音 Speech \(a)%") }
+        if let q = qwenDownloadPct, q < 100 { parts.append("Qwen \(q)%") }
+        statusMessage = "準備模型 Preparing models… \(parts.joined(separator: " · "))"
     }
 
-    /// Short, actionable description of a model-load/download error (instead of
-    /// dumping a raw Swift error at the user).
+    /// What the user can do about a failed model load or download. The caller logs
+    /// the error itself.
     static func humanizeError(_ error: Error) -> String {
         let ns = error as NSError
-        if ns.domain == NSURLErrorDomain {
-            switch ns.code {
-            case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost,
-                 NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
-                return "無法連上網路（模型需要下載）"
-            case NSURLErrorTimedOut:
-                return "連線逾時"
-            default:
-                return "網路錯誤（\(ns.code)）"
-            }
+        switch (ns.domain, ns.code) {
+        case (NSURLErrorDomain, NSURLErrorTimedOut):
+            return "連線逾時 The connection timed out"
+        case (NSURLErrorDomain, _):
+            return "無法連上網路，請檢查連線 No connection, check the network"
+        case (NSCocoaErrorDomain, NSFileWriteOutOfSpaceError), (NSPOSIXErrorDomain, Int(ENOSPC)):
+            return "磁碟空間不足 The disk is full"
+        default:
+            return "模型檔案不完整或無法下載 The model files are incomplete or could not be downloaded"
         }
-        if error is ASRServiceError { return "模型檔案不完整，將於下次開始時重新下載" }
-        return ns.localizedDescription
     }
 
     private var recognitionStartTask: Task<Void, Never>?
     private var recognitionGeneration: UInt64 = 0
+    private var didReportLostAudio = false
 
     func startRecognition() async {
         // Idle only — and never while a summary is running (its `releaseQwen()`
@@ -1716,6 +1695,15 @@ final class CaptureViewModel: ObservableObject {
         // the same ASR variant would corrupt the cache).
         guard !isClosingResources, recognitionStartTask == nil, asrState == .idle, !isSummarizing,
               !isDownloadingModels, !isResettingPermissions else { return }
+        let chosen = AudioSourceType.allCases.filter(isChosen)
+        guard let first = chosen.first else {
+            statusMessage = .problem("請先開啟音訊來源：系統聲或麥克風 Turn on a source first: System or Mic")
+            return
+        }
+        guard chosen.contains(where: { Self.permission(for: $0).isGranted }) else {
+            reportMissingPermission(first)
+            return
+        }
         recognitionGeneration &+= 1
         let startupToken = recognitionGeneration
         asrState = .loading
@@ -1731,9 +1719,8 @@ final class CaptureViewModel: ObservableObject {
         // in flight has to be cancelled AND awaited before the meeting touches
         // either — unloading the Qwen container mid-generation is the known
         // GPU.clearCache crash, and the composer also owns `asr.onEvent` while
-        // it dictates. The eval runner too: it is 22 consecutive generations on
-        // the same host, so starting a meeting without draining it left the
-        // longest of the three running straight into `loadModels`.
+        // it dictates. The eval runner too: it runs one generation after another on
+        // the same host.
         await drainPromptWorkloads()
         guard startupToken == recognitionGeneration, !Task.isCancelled, !isResettingPermissions else { return }
         Self.log.notice("Caption startup prompt cleanup: \(String(describing: ContinuousClock.now - began), privacy: .public)")
@@ -1747,7 +1734,8 @@ final class CaptureViewModel: ObservableObject {
             guard startupToken == recognitionGeneration, !Task.isCancelled, !isResettingPermissions else { return }
             guard online else {
                 asrState = .idle
-                statusMessage = "目前離線，且所選語言的辨識模型尚未下載（約 600 MB）。請連上網路後再按「開始」。"
+                statusMessage = .problem("目前離線，語音模型尚未下載，請連上網路後再按「開始」 "
+                    + "Offline, and the speech model is not downloaded yet. Connect, then press Start.")
                 return
             }
         }
@@ -1761,7 +1749,6 @@ final class CaptureViewModel: ObservableObject {
             asr.scenario = settings.scenario
             asr.diarizationEnabled = settings.diarizationEnabled
             asr.diarizationSensitivity = settings.diarizationSensitivity
-            asr.keepAcousticContext = settings.keepAcousticContext
             asr.onLoadProgress = { [weak self] p in
                 Task { @MainActor in
                     guard let self, self.recognitionGeneration == startupToken else { return }
@@ -1771,13 +1758,34 @@ final class CaptureViewModel: ObservableObject {
             }
             try await asr.loadModels(tier: settings.asrTier)
             guard startupToken == recognitionGeneration, !Task.isCancelled, !isResettingPermissions else { return }
-            Self.log.notice("Caption startup disk and speaker preparation finished at \(String(describing: ContinuousClock.now - began), privacy: .public)")
+            clearMissingVariantNote()
+            Self.log.notice("Caption startup disk preparation finished at \(String(describing: ContinuousClock.now - began), privacy: .public)")
             router.beginSession()
+            earlyEvents.removeAll()
             try await asr.startStream()
             guard startupToken == recognitionGeneration, !Task.isCancelled, !isResettingPermissions else { return }
+            // Opened only now: a dictation that just closed would switch the microphone
+            // off again, and audio is dropped until the stream runs.
+            var sourceProblem: (message: StatusLine, action: PermissionPane?)?
+            for source in AudioSourceType.allCases where isChosen(source) {
+                if Self.permission(for: source).isGranted {
+                    if await openSource(source) { continue }
+                    guard startupToken == recognitionGeneration, !Task.isCancelled,
+                          !isResettingPermissions else { return }
+                } else {
+                    reportMissingPermission(source)
+                }
+                sourceProblem = (statusMessage, statusAction)
+            }
+            guard micEnabled || systemEnabled else {
+                asr.cancelStream(keepModelsResident: true)
+                asrState = .idle
+                return
+            }
             currentSession = store.beginSession(settings: settings)
             Self.log.notice("Caption startup transcript ready at \(String(describing: ContinuousClock.now - began), privacy: .public)")
             segmentIndex = 0
+            follow = TranscriptFollow()
             lines.removeAll()
             summaryText = ""
             lastSummaryEN = nil
@@ -1787,27 +1795,31 @@ final class CaptureViewModel: ObservableObject {
             acceptingCorrections = true
             correctionQueue.removeAll()
             qwenLoadFailures = 0
+            didReportLostAudio = false
             asrDownloadPct = nil
             resetLiveCaptionState()
             overlay.model.clear()
             // Honest state: the files are on disk but the model memory-load runs
-            // in the background (startStream kicked it off). Show "warming" until
-            // it's resident; `refreshWarmingState` flips to listening when the
-            // pending load completes. If the model is already resident (isWarm)
-            // and nothing is loading, go straight to listening.
-            if asr.isWarm {
-                asrState = .listening
-                statusMessage = Self.listeningMessage
-            } else {
-                asrState = .warming
-                statusMessage = Self.warmingMessage
-                refreshWarmingState()
+            // in the background (startStream kicked it off). `refreshWarmingState`
+            // flips to listening once it is resident, at once if it already is.
+            modelStage = asr.modelStage
+            shownModelMessage = warmingMessage
+            statusMessage = "\(shownModelMessage)"
+            asrState = .warming
+            refreshWarmingState()
+            earlyEvents.forEach(handle)
+            earlyEvents.removeAll()
+            if let sourceProblem, !captionModelLoadFailed {
+                statusMessage = sourceProblem.message
+                statusAction = sourceProblem.action
             }
         } catch {
             guard startupToken == recognitionGeneration, !Task.isCancelled else { return }
+            Self.log.error("Caption startup failed: \(String(reflecting: error), privacy: .public)")
             asrState = .idle
             asrDownloadPct = nil
-            statusMessage = "模型載入失敗：\(Self.humanizeError(error))。再按一次「開始」即可重試。"
+            statusMessage = .problem("語音模型無法使用 Speech model unavailable: \(Self.humanizeError(error))"
+                + " · 按「開始」重試 Press Start to try again")
         }
     }
 
@@ -1815,86 +1827,118 @@ final class CaptureViewModel: ObservableObject {
         recognitionGeneration &+= 1
         recognitionStartTask?.cancel()
         recognitionStartTask = nil
+        closeSources()
         asr.cancelStream(keepModelsResident: true)
         asrState = .idle
     }
 
     // MARK: - Model preflight / uninstall
 
-    /// Whether all on-disk models are present — ASR, Silero VAD, Qwen, and the
-    /// pyannote diarization pair when that setting is on (it now is by default).
-    /// Checked for the **currently selected** first language + tier, not just any
-    /// cached variant: every language/tier pair is a separate ~600 MB download.
-    var modelsPresent: Bool {
-        NemotronStreamingService.variantPresent(
+    /// What the current settings still have to download, with the size in MB. Checked for the
+    /// **selected** language and tier: each of the six speech models is its own download.
+    private var missingModels: [(name: String, megabytes: Int)] {
+        let speech = NemotronStreamingService.variantPresent(
             language: settings.firstLanguage, tier: settings.asrTier)
-            && NemotronStreamingService.vadModelPresent
-            && (!settings.diarizationEnabled || NemotronStreamingService.diarizationModelPresent)
-            && qwenHost.isComplete
+        let speakers = !settings.diarizationEnabled || NemotronStreamingService.diarizationModelPresent
+        let all = [
+            (speech, "語音辨識 Speech recognition (\(settings.firstLanguage), \(settings.asrTier))", 650),
+            (NemotronStreamingService.vadModelPresent, "語音偵測 Voice detection", 1),
+            (speakers, "講者名稱 Speaker names", 14),
+            (qwenHost.isComplete, "翻譯、摘要、提示詞 Translation, summaries, prompts (Qwen)", 2_300),
+        ]
+        return all.filter { !$0.0 || AppEnvironment.isUIFixture }.map { ($0.1, $0.2) }
+    }
+
+    /// The list in the download dialog, read from disk once when it opens.
+    private(set) var modelDownloadList = ""
+
+    func offerModelDownload() {
+        let missing = missingModels
+        let size = { ($0 as Int) < 1_000 ? "\($0) MB" : String(format: "%.1f GB", Double($0) / 1_000) }
+        modelDownloadList = missing.map { "• \($0.name): \(size($0.megabytes))" }.joined(separator: "\n")
+        if missing.count > 1 {
+            modelDownloadList += "\n合計約 Total about \(size(missing.reduce(0) { $0 + $1.megabytes }))"
+        }
+        showModelDownloadPrompt = true
     }
 
     /// At launch: if any model is missing, prompt the user to download up front
     /// (instead of stalling the first meeting). No-op once everything is cached.
-    /// While the crash-recovery prompt is up, defer — presenting two alerts on
-    /// the same view at once drops one of them; the recovery actions re-invoke
-    /// this when they finish.
     func preflightModels() {
-        guard !showRecoveryPrompt else { return }
-        if !modelsPresent { showModelDownloadPrompt = true }
+        if !missingModels.isEmpty { offerModelDownload() }
     }
 
-    // MARK: - Crash recovery (FR-008)
+    // MARK: - Meeting history (FR-008)
 
-    /// At launch: a persisted session that was never ended means the app died
-    /// mid-meeting. Offer recovery instead of silently keeping (or, worse,
-    /// overwriting) the data. Guarded to THIS launch's pre-meeting state: a
-    /// second window's `.task` (⌘N) re-runs this mid-meeting, and the live
-    /// session must never be mistaken for a crashed one.
-    func checkForRecoverableSession() {
-        guard asrState == .idle, currentSession == nil,
-              let fileStore = store as? FileTranscriptStore,
-              let recovered = fileStore.recoverIncompleteSession(),
-              !recovered.segments.isEmpty else { return }
-        recoverableCount = recovered.segments.count
-        showRecoveryPrompt = true
+    private var fileStore: FileTranscriptStore? { store as? FileTranscriptStore }
+    /// Nil when the data folder cannot be used and the transcript is only in memory.
+    var history: MeetingHistory? { fileStore?.history }
+    var openMeetingFile: URL? { fileStore?.fileURL }
+    var openMeetingID: UUID? { currentSession?.id }
+
+    /// Anything still running could write into the meeting that is being opened.
+    var canSwitchMeeting: Bool { asrState == .idle && !isSummarizing && !isClosingResources }
+
+    /// At launch: a meeting without an end time means the app died during it. It
+    /// is already kept, so one line, once, is enough. A second window runs this too,
+    /// and a live meeting must not be mistaken for an interrupted one.
+    func reportInterruptedMeeting() async {
+        guard asrState == .idle, currentSession == nil, let history else { return }
+        let latest = await Task.detached(priority: .utility) { history.latest() }.value
+        guard let latest, latest.session.isActive, asrState == .idle, currentSession == nil else { return }
+        let reportedKey = "FlowTranslate.ReportedInterruptedMeeting"
+        let id = latest.session.id.uuidString
+        guard AppEnvironment.preferences.string(forKey: reportedKey) != id else { return }
+        AppEnvironment.preferences.set(id, forKey: reportedKey)
+        statusMessage = "上次會議未正常結束，已保留在「紀錄」 The last meeting was interrupted. It is kept in History."
     }
 
-    /// Load the crashed session's transcript into the UI (export + summary work
-    /// as after a normal meeting) and close the session durably.
-    func recoverIncompleteSession() {
-        showRecoveryPrompt = false
-        defer { preflightModels() }   // deferred launch prompt (see preflightModels)
-        guard asrState == .idle, currentSession == nil,
-              let fileStore = store as? FileTranscriptStore,
-              let recovered = fileStore.recoverIncompleteSession() else { return }
-        currentSession = recovered.session
-        segmentIndex = (recovered.segments.map(\.index).max() ?? -1) + 1
-        lines = recovered.segments.map { seg in
-            CaptionLine(
-                id: seg.id,
-                english: seg.sourceText,
-                chinese: seg.translatedText,
-                source: seg.source,
-                timestamp: recovered.session.startedAt.addingTimeInterval(seg.startTime),
-                speakerLabel: seg.speakerLabel)   // persisted; dropping it blanked the speaker column
+    /// Show a stored meeting, so that Summary and Export work on it as after a meeting.
+    func openMeeting(_ item: MeetingListItem) throws {
+        guard canSwitchMeeting, let fileStore else { return }
+        show(try fileStore.open(item.url))
+        statusMessage = "已開啟會議紀錄（\(item.sentenceCount) 句） Opened from History"
+    }
+
+    /// `report` also gets the outcome, because History covers the status line.
+    func exportMeeting(_ item: MeetingListItem, report: @escaping (StatusLine) -> Void) throws {
+        guard let fileStore else { return }
+        fileStore.flush()
+        export(try fileStore.history.load(item.url), report: report)
+    }
+
+    /// To the Trash, so a wrong click can be undone in Finder.
+    func deleteMeeting(_ item: MeetingListItem) throws {
+        if item.url == openMeetingFile {
+            guard canSwitchMeeting else { return }
+            fileStore?.close()
+            show(nil)
+            statusMessage = "待命 Idle"
         }
-        summaryText = ""
-        lastSummaryEN = nil
-        lastSummaryZH = nil
-        fileStore.endSession()   // close + flush → no longer flagged incomplete
-        statusMessage = "已恢復上次未結束的會議（\(recovered.segments.count) 句）· 可「匯出」或產生「摘要」"
+        try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
     }
 
-    /// Throw the crashed session away (the user decided it isn't needed).
-    /// Same guards as recovery: never `clear()` the store mid-meeting — that
-    /// would nil the live session and silently stop all persistence.
-    func discardIncompleteSession() {
-        showRecoveryPrompt = false
-        defer { preflightModels() }
-        guard asrState == .idle, currentSession == nil else { return }
-        (store as? FileTranscriptStore)?.clear()
-        statusMessage = "已捨棄上次未結束的逐字稿"
+    private func show(_ record: MeetingRecord?) {
+        currentSession = record?.session
+        // Reading starts at the top, not at the end like a live meeting.
+        follow = TranscriptFollow(isFollowing: record == nil)
+        lines = (record?.segments ?? []).map { segment in
+            CaptionLine(id: segment.id, english: segment.sourceText, chinese: segment.translatedText,
+                        source: segment.source, timestamp: segment.createdAt,
+                        speakerLabel: segment.speakerLabel)
+        }
+        showSummary(english: record?.summaryEnglish, chinese: record?.summaryChinese)
     }
+
+    // MARK: - Transcript scrolling
+
+    func transcriptScrolled(distanceToEnd: Double) {
+        var next = follow
+        next.userScrolled(distanceToEnd: distanceToEnd)
+        if next != follow { follow = next }
+    }
+
+    func followLatest() { follow.jumpToLatest() }
 
     // MARK: - Termination
 
@@ -1913,32 +1957,35 @@ final class CaptureViewModel: ObservableObject {
     func downloadAllModels() async {
         guard !isClosingResources, !isDownloadingModels, asrState == .idle else { return }
         guard await NetworkCheck.isOnline() else {
-            statusMessage = "目前離線，無法下載模型。請連上網路後再試。"
+            statusMessage = .problem("目前離線，無法下載模型，請連上網路後再試 Offline. Connect, then try again.")
             return
         }
         guard !isClosingResources, !controlWindowClosed, !isDownloadingModels,
               asrState == .idle else { return }
         isDownloadingModels = true
         showModelDownloadPrompt = false
-        statusMessage = "Downloading models…"
+        statusMessage = "下載模型中 Downloading models…"
         prefetchQwen()
         asr.currentLanguage = settings.firstLanguage
-        asr.diarizationEnabled = settings.diarizationEnabled
-        asr.diarizationSensitivity = settings.diarizationSensitivity
-        asr.keepAcousticContext = settings.keepAcousticContext
         asr.onLoadProgress = { [weak self] p in
-            Task { @MainActor in self?.statusMessage = "下載 ASR 模型… \(Int(p * 100))%" }
+            Task { @MainActor in self?.statusMessage = "下載語音模型 Downloading the speech model… \(Int(p * 100))%" }
         }
-        do { try await asr.loadModels(tier: settings.asrTier) } catch {
-            statusMessage = "ASR 模型下載失敗：\(Self.humanizeError(error))"
+        var failure = ""
+        do {
+            try await asr.loadModels(tier: settings.asrTier)
+            clearMissingVariantNote()
+        } catch {
+            Self.log.error("Speech model download failed: \(String(reflecting: error), privacy: .public)")
+            failure = ": " + Self.humanizeError(error)
         }
         _ = await asr.prefetchVAD()
+        if settings.diarizationEnabled { await asr.prefetchSpeakerModels() }
         await qwenPrefetchTask?.value
         isDownloadingModels = false
         prepareForCaptions(refresh: true)
-        statusMessage = modelsPresent
+        statusMessage = missingModels.isEmpty
             ? "模型已就緒 Models ready"
-            : "部分模型仍未下載 — 請檢查網路後重試 Some models still missing"
+            : .problem("部分模型未下載，請檢查網路再試 Some models are missing. Check the network and try again\(failure)")
     }
 
     /// Delete private models + app data, remove the app's privacy (TCC)
@@ -1952,6 +1999,9 @@ final class CaptureViewModel: ObservableObject {
         // ASR/VAD/speaker cache or unrelated models owned by another project.
         try? fm.removeItem(at: appSupport.appendingPathComponent("FlowTranslate", isDirectory: true))
         if let bundleId = Bundle.main.bundleIdentifier {
+            // Core ML keeps the compiled models there, more than 1 GB for each variant.
+            let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            try? fm.removeItem(at: caches.appendingPathComponent(bundleId, isDirectory: true))
             UserDefaults.standard.removePersistentDomain(forName: bundleId)
         } else {
             UserDefaults.standard.removeObject(forKey: "FlowTranslate.CaptionSettings")
@@ -1981,30 +2031,22 @@ final class CaptureViewModel: ObservableObject {
             // user toggles (which intentionally reject changes during dictation).
             await drainPromptWorkloads()
             await endMeeting()
+            // Unpicked too, because only flipping a switch may ask for permission again.
             if resetsMic {
-                router.disable(.microphone)
-                micEnabled = false
-                levels.mic = 0
+                closeSource(.microphone)
+                settings.captureMicrophone = false
             }
             if resetsSystem {
-                router.disable(.system)
-                systemEnabled = false
-                levels.system = 0
-                echoLock.withLock { systemSourceOn = false }
+                closeSource(.system)
+                settings.captureSystemAudio = false
             }
             let report = AppEnvironment.isUIFixture
                 ? Permissions.ResetReport()
                 : Permissions.resetPrivacyPermissions(services: services)
-            statusMessage = report.summary
-            statusAction = nil
+            statusMessage = report.isCompleteSuccess ? "\(report.summary)" : .problem(report.summary)
             return report
         }
         permissionResetTask = task
-        // The report's own summary, not a verdict derived from it: collapsing the
-        // services into one boolean is wrong when only some fail, and a fixed "run
-        // these by hand" line is useless when the reason is that `tccutil` cannot
-        // resolve the bundle identifier.
-        //
         // Returned as well as posted to the status line: the caller is a sheet
         // that stays open, and the status line is on the window behind it.
         let report = await task.value
@@ -2027,24 +2069,35 @@ final class CaptureViewModel: ObservableObject {
             return
         }
         guard asrState.isMeetingActive || meetingStop.isRunning else { return }
+        // Quit and a closed window do not wait for a model.
+        if isClosingResources, !asr.isWarm { discardUntranscribed() }
         await meetingStop.run { [self] in await finishMeeting() }
     }
 
+    /// End now, without what was said before the speech model was ready.
+    func discardUntranscribed() {
+        guard isCatchingUp else { return }
+        isCatchingUp = false
+        // Keeps the running load, so the next Start does not begin a second one.
+        asr.cancelStream(keepModelsResident: true)
+    }
+
     private func finishMeeting() async {
-        let cancelledColdLoad = asrState == .warming && !asr.isWarm
-        let modelLoadFailure = asr.modelLoadFailure
+        let startedCold = !asr.isWarm && asr.modelLoadFailure == nil
+        isStopping = true
+        isCatchingUp = startedCold
+        defer { isStopping = false }
+        closeSources()
         statusMessage = "結束中… Stopping"
+        refreshWarmingState()
         // Includes pending cold-start audio, final decoding and delivery on the
         // MainActor. Keep the session active until the last event is stored.
-        if cancelledColdLoad {
-            // No recognizer exists to drain yet. Cancel this session's pending
-            // audio immediately, while retaining the single shared native load
-            // so a subsequent Start cannot launch a duplicate CoreML compile.
-            asr.cancelStream(keepModelsResident: true)
-        } else {
-            asr.stopStream(keepModelsResident: true)
-            await asr.drain()
-        }
+        asr.stopStream(keepModelsResident: true)
+        if isClosingResources { discardUntranscribed() }
+        await asr.drain()
+        let isDiscarded = startedCold && !isCatchingUp
+        isCatchingUp = false
+        let modelLoadFailed = asr.modelLoadFailure != nil
         acceptingCorrections = false
         // The ASR's last final can just have queued a translation. Complete
         // accepted final sentences instead of cancelling them during unload.
@@ -2057,38 +2110,52 @@ final class CaptureViewModel: ObservableObject {
                 guard !tasks.isEmpty else { break } // backend changed/unavailable
                 for task in tasks { await task.value }
             }
+        } else {
+            await waitForAppleTranslations()
         }
         // Stop accepting new work first, so nothing can be queued behind the
         // drain that `releaseQwen()` performs before it frees the model.
         acceptingTranslations = false
         await releaseQwen()       // drains both queues, then frees the model
         store.endSession()
+        currentSession?.endedAt = Date()
         asrState = .idle
         interimText = ""
         interimChinese = ""
         resetLiveCaptionState()
-        overlay.model.clear()
+        // Pinned text is being read. It goes when it is unpinned or at the next Start.
+        if !overlay.model.isPinned { overlay.model.clear() }
         prepareForCaptions()
         if settings.autoCloseOverlayOnStop { overlayOn = false }   // opt-in (Settings)
         // Keep `lines` (the transcript) so it can be summarized / exported on demand.
-        if let modelLoadFailure {
-            statusMessage = "模型載入失敗：\(modelLoadFailure)。可按「開始」重試。"
+        if modelLoadFailed {
+            statusMessage = .problem("語音模型載入失敗，剛才說的話沒有辨識，可按「開始」重試 "
+                + "The speech model failed to load, so what was said is not transcribed. Press Start to try again.")
         } else {
-            statusMessage = cancelledColdLoad
-                ? "已取消尚未就緒的辨識 Cancelled · 未辨識的音訊已捨棄，模型仍在背景準備"
-                : "已結束 Done · 可按「摘要 Summary」產生摘要"
+            statusMessage = switch (isDiscarded, lines.isEmpty) {
+            case (true, true): "已放棄，剛才說的話沒有辨識 Discarded. What was said is not transcribed."
+            case (true, false): "已放棄，其餘的話沒有辨識 Discarded. The rest of what was said is not transcribed."
+            case (false, true): "已結束，沒有聽到說話 Done. No speech was heard."
+            case (false, false): "已結束，可按「摘要」產生摘要 Done. Press Summary for a summary."
+            }
+        }
+    }
+
+    /// A translation not back within five seconds of being asked for has failed.
+    /// The translator lives in the window, so nothing can arrive once that is closed.
+    private func waitForAppleTranslations() async {
+        defer { awaitingApple.removeAll() }
+        if !awaitingApple.isEmpty { statusMessage = "完成最後翻譯中… Finishing translations" }
+        while !controlWindowClosed, awaitingApple.values.contains(where: { $0.asked.duration(to: .now) < .seconds(5) }) {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
         }
     }
 
     /// Whether a finished-meeting transcript is available to summarize on demand
     /// (drives the Summary button: only after a meeting has ended, with content).
     var canSummarize: Bool {
-        // The prompt checks are not optional: those features hold the same Qwen
-        // host, and summarizing while one is generating would unload the
-        // container mid-flight. `busyPromptWorkloads` answers without building
-        // anything, so this no longer depends on evaluation order to stay lazy —
-        // which is what the previous version needed a paragraph to explain and
-        // three other call sites broke anyway.
+        // The prompt features hold the same Qwen host, and summarizing while one is
+        // generating would unload the container mid-flight.
         guard !isClosingResources, asrState == .idle, !isSummarizing, currentSession != nil, !lines.isEmpty
         else { return false }
         return !busyPromptWorkloads
@@ -2115,13 +2182,13 @@ final class CaptureViewModel: ObservableObject {
         }
         asr.releaseModels()       // summary needs memory; idle meetings reuse ASR weights
         captionPrewarmInProgress = false
-        statusMessage = "產生摘要中… Generating summary…"
+        statusMessage = "產生摘要中 Generating the summary…"
         await summarize()
         if !isClosingResources { await releaseQwen(summaryFinished: true) }
         guard !Task.isCancelled else { return }
         // Honest completion status: `summarize()` can fail on both backends.
         statusMessage = summaryText.isEmpty
-            ? "摘要失敗 Summary failed · 請再試一次（記憶體不足或模型未下載）"
+            ? .problem("摘要失敗，請再試一次 The summary failed, please try again")
             : "摘要完成 Summary ready"
     }
 
@@ -2135,9 +2202,8 @@ final class CaptureViewModel: ObservableObject {
                 _ = await CancellableTaskWait.wait(for: prefetch)
             }
             try Task.checkCancellation()
-            statusMessage = "產生摘要中 Generating summary (Qwen3-4B)…"
             pair = try await mlxSummarizer.summarizeBilingual(session: session, segments: store.segments) { p in
-                Task { @MainActor in self.statusMessage = "Summarizing… \(Int(p * 100))%" }
+                Task { @MainActor in self.statusMessage = "產生摘要中 Generating the summary… \(Int(p * 100))%" }
             }
         } catch is CancellationError {
             return
@@ -2146,17 +2212,22 @@ final class CaptureViewModel: ObservableObject {
             // MLX unavailable (offline / first-run download failed / low memory):
             // fall back to the on-device extractive summary so the user still gets one.
             Self.log.error("Qwen summary failed: \(String(reflecting: error), privacy: .public)")
-            modelStatus = "Qwen 摘要無法產生，改用內建摘要（Qwen summary unavailable, using built-in fallback）"
-            statusMessage = "改用內建摘要 Using built-in summary…"
+            modelStatus = .problem("Qwen 無法產生摘要，改用較簡單的內建摘要 Qwen could not summarize, so this is the simpler built-in summary")
             pair = try? await fallbackSummarizer.summarizeBilingual(session: session, segments: store.segments, progress: nil)
         }
 
         guard let pair, !Task.isCancelled else { return }
-        lastSummaryEN = pair.english
-        lastSummaryZH = pair.chinese
-        // Show English and Traditional Chinese as separate sections.
-        summaryText = "🇬🇧 English\n" + Self.renderSummary(pair.english)
-            + "\n\n🇹🇼 繁體中文\n" + Self.renderSummary(pair.chinese)
+        showSummary(english: pair.english, chinese: pair.chinese)
+        fileStore?.saveSummary(english: pair.english, chinese: pair.chinese)
+    }
+
+    /// Show English and Traditional Chinese as separate sections.
+    private func showSummary(english: Summary?, chinese: Summary?) {
+        lastSummaryEN = english
+        lastSummaryZH = chinese
+        summaryText = [english.map { "🇬🇧 English\n" + Self.renderSummary($0) },
+                       chinese.map { "🇹🇼 繁體中文\n" + Self.renderSummary($0) }]
+            .compactMap(\.self).joined(separator: "\n\n")
     }
 
     /// Render a single-language summary as a readable text block.
@@ -2199,9 +2270,6 @@ final class CaptureViewModel: ObservableObject {
     private var closeResourcesTask: Task<Void, Never>?
     private var isClosingResources: Bool { terminationRequested || closeResourcesTask != nil }
 
-    /// Observe the main control window's close so that closing it stops capturing and
-    /// hides the overlay (the app stays running for a quick reopen). Filtered to the
-    /// exact window, so closing the Settings sheet doesn't trigger it.
     var audioSourcesLocked: Bool { isClosingResources || busyPromptWorkloads || isResettingPermissions }
 
     /// Capture the presenting window once. NSApp.mainWindow can become the
@@ -2213,6 +2281,9 @@ final class CaptureViewModel: ObservableObject {
                       height: min(660, max(320, available.height - 40)))
     }
 
+    /// Observe the main control window's close so that closing it stops capturing and
+    /// hides the overlay (the app stays running for a quick reopen). Filtered to the
+    /// exact window, so closing the Settings sheet doesn't trigger it.
     func bindMainWindow(_ window: NSWindow?) {
         guard let window, !controlWindows.contains(window),
               !controlWindowClosed || window.isVisible else { return }
@@ -2255,15 +2326,7 @@ final class CaptureViewModel: ObservableObject {
         overlayOn = false
         captionPrewarmInProgress = false
         summaryTask?.cancel()
-        for source in AudioSourceType.allCases {
-            sourceGenerations[source, default: 0] &+= 1
-            router.disable(source)
-        }
-        micEnabled = false
-        systemEnabled = false
-        levels.mic = 0
-        levels.system = 0
-        echoLock.withLock { systemSourceOn = false }
+        closeSources()
 
         let task = Task { [self] in
             await endMeeting()
@@ -2283,33 +2346,15 @@ final class CaptureViewModel: ObservableObject {
         return task
     }
 
-    /// Reset all overlay-related preferences to defaults (font, opacity, line count,
-    /// primary line, interim style, click-through, auto-close, position) — the overlay's ↺.
-    /// One assignment → one `applySettings`, and a nil position re-centres it.
-    func resetOverlaySettings() {
-        var s = settings
-        let d = CaptionSettings.default
-        s.overlayFontSize = d.overlayFontSize
-        s.overlayOpacity = d.overlayOpacity
-        s.historyLineCount = d.historyLineCount
-        s.primaryLineOnTop = d.primaryLineOnTop
-        s.interimStyle = d.interimStyle
-        s.clickThrough = d.clickThrough
-        s.autoCloseOverlayOnStop = d.autoCloseOverlayOnStop
-        s.overlayBottomAnchor = nil
-        settings = s
-    }
-
     // MARK: - Export
 
-    /// File extension and display name for each export format.
-    private static func exportFileType(_ format: ExportFormat) -> (ext: String, label: String) {
+    private static func fileExtension(_ format: ExportFormat) -> String {
         switch format {
-        case .markdown:  return ("md", "Markdown")
-        case .plainText: return ("txt", "Plain text")
-        case .srt:       return ("srt", "SRT subtitles")
-        case .vtt:       return ("vtt", "WebVTT subtitles")
-        case .json:      return ("json", "JSON")
+        case .markdown:  return "md"
+        case .plainText: return "txt"
+        case .srt:       return "srt"
+        case .vtt:       return "vtt"
+        case .json:      return "json"
         }
     }
 
@@ -2317,112 +2362,181 @@ final class CaptureViewModel: ObservableObject {
     /// the save panel, so all five `TranscriptExporter` produces are reachable.
     func exportTranscript() {
         guard let session = currentSession else { return }
+        export(MeetingRecord(session: session, segments: store.segments,
+                             summaryEnglish: lastSummaryEN, summaryChinese: lastSummaryZH))
+    }
 
+    private func export(_ record: MeetingRecord, report: @escaping (StatusLine) -> Void = { _ in }) {
         let panel = NSSavePanel()
-        let stamp = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmm"; return f.string(from: Date()) }()
+        let stamp = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmm"; return f.string(from: record.session.startedAt) }()
         panel.nameFieldStringValue = "FlowTranslate-\(stamp).md"
         panel.canCreateDirectories = true
         panel.title = "匯出逐字稿 Export transcript"
         panel.message = "副檔名決定格式 The extension picks the format: "
-            + ExportFormat.allCases.map { Self.exportFileType($0).ext }.joined(separator: " · ")
+            + ExportFormat.allCases.map(Self.fileExtension).joined(separator: " · ")
         panel.allowedContentTypes = ExportFormat.allCases.compactMap {
-            UTType(filenameExtension: Self.exportFileType($0).ext)
+            UTType(filenameExtension: Self.fileExtension($0))
         }
         panel.begin { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
             // Map the chosen extension back to a format; anything unexpected
             // falls back to Markdown rather than failing the export.
             let chosen = url.pathExtension.lowercased()
-            let format = ExportFormat.allCases.first { Self.exportFileType($0).ext == chosen } ?? .markdown
+            let format = ExportFormat.allCases.first { Self.fileExtension($0) == chosen } ?? .markdown
             do {
                 let data = try TranscriptExporter().exportBilingual(
-                    session: session, segments: self.store.segments,
-                    chinese: self.lastSummaryZH, english: self.lastSummaryEN, format: format)
+                    session: record.session, segments: record.segments,
+                    chinese: record.summaryChinese, english: record.summaryEnglish, format: format)
                 try data.write(to: url)
-                self.statusMessage = "Exported \(Self.exportFileType(format).label) to \(url.path)"
+                self.statusMessage = "已匯出 Exported: \(url.lastPathComponent)"
             } catch {
-                self.statusMessage = "Export failed: \(error.localizedDescription)"
+                Self.log.error("export failed: \(String(reflecting: error), privacy: .public)")
+                self.statusMessage = .problem("匯出失敗，請換一個位置再試 Not exported. Try another folder.")
             }
+            report(self.statusMessage)
         }
     }
 
     // MARK: - Audio sources
 
-    func toggleMic() async {
-        guard !audioSourcesLocked else { return }
-        let token = sourceGenerations[.microphone, default: 0]
-        if micEnabled {
-            router.disable(.microphone); micEnabled = false; levels.mic = 0
+    /// Off while a change could race the start or the stop of a meeting.
+    var canToggleSources: Bool {
+        !audioSourcesLocked && asrState != .loading && !isStopping && !captionModelLoadFailed
+    }
+
+    /// Why a chosen source is not being heard right now.
+    var closedSourceNote: String {
+        asrState.isMeetingActive && canToggleSources
+            ? "沒有收音，請重新開關 Not capturing, switch off and on"
+            : "按「開始」後收音 Starts with the meeting"
+    }
+
+    /// The only place that may raise a permission dialog.
+    func toggleSource(_ source: AudioSourceType) async {
+        guard canToggleSources else { return }
+        if isChosen(source) {
+            choose(source, false)
+            closeSource(source)
+            statusMessage = "\(Self.name(of: source)) 已關閉 Off"
             return
         }
-        // One shared rule with the dictation path: asked once when macOS has
-        // never been asked, never again after a grant.
-        let granted = await Permissions.ensureMicrophone()
-        guard token == sourceGenerations[.microphone, default: 0] else { return }
+        let token = sourceGenerations[source, default: 0]
+        let askedBefore = Permissions.didPromptScreenRecording
+        let granted = switch source {
+        case .microphone: await Permissions.ensureMicrophone()
+        case .system: await Permissions.requestScreenRecordingOnce()
+        }
+        guard token == sourceGenerations[source, default: 0] else { return }
         guard granted else {
-            // Offered, not opened. Once macOS has recorded a denial,
-            // `requestAccess` returns false without ever showing a dialog again,
-            // so System Settings is the only thing that can change the answer —
-            // but going there is the user's decision to make, not a side effect of
-            // flipping a switch. The button is right beside the message.
-            statusMessage = "麥克風權限被拒 Microphone denied — "
-                + "系統設定 → 隱私權與安全性 → 麥克風"
-            statusAction = .microphone
+            reportMissingPermission(source, askedBefore: askedBefore)
             return
         }
-        do {
-            try await router.enable(.microphone)
-            guard token == sourceGenerations[.microphone, default: 0] else {
-                return
-            }
-            micEnabled = true
-            statusMessage = "麥克風已開啟"
-        } catch is CancellationError {
-            return
-        } catch {
-            guard token == sourceGenerations[.microphone, default: 0] else { return }
-            statusMessage = "麥克風啟動失敗: \(error.localizedDescription)"
+        choose(source, true)
+        if !asrState.isMeetingActive {
+            statusMessage = "\(Self.name(of: source))：按「開始」後收音 Starts with the meeting"
+        } else if await openSource(source) {
+            statusMessage = "\(Self.name(of: source)) 已開啟 On"
         }
     }
 
-    func toggleSystem() async {
-        guard !audioSourcesLocked else { return }
-        let token = sourceGenerations[.system, default: 0]
-        if systemEnabled {
-            router.disable(.system); systemEnabled = false; levels.system = 0
-            echoLock.withLock { systemSourceOn = false }
-        } else {
-            let granted = await Permissions.requestScreenRecordingOnce()
-            guard token == sourceGenerations[.system, default: 0] else { return }
-            guard granted else {
-                // The advice changes after the first attempt. A grant is resolved
-                // when the process starts, so "I turned it on and it still says
-                // this" is the expected second attempt and the answer is a
-                // relaunch — not the reset, which is for the different case where
-                // a rebuilt binary no longer matches its TCC entry.
-                //
-                // Offered rather than opened, for the same reason `toggleMic`
-                // offers: the pane is what unblocks this, and the trip there is
-                // the user's to take.
-                statusMessage = Permissions.screenRecordingHint
-                statusAction = .screenRecording
-                return
-            }
-            do {
-                try await router.enable(.system)
-                guard token == sourceGenerations[.system, default: 0] else {
-                    return
-                }
-                systemEnabled = true
-                echoLock.withLock { systemSourceOn = true }
-            } catch is CancellationError {
-                return
-            } catch {
-                guard token == sourceGenerations[.system, default: 0] else { return }
-                statusMessage = "系統音訊啟動失敗：\(error.localizedDescription) · 請確認螢幕錄製權限並重新啟動 App"
-                statusAction = .screenRecording
-            }
+    private static func name(of source: AudioSourceType) -> String {
+        source == .microphone ? "麥克風 Mic" : "系統聲 System audio"
+    }
+
+    private static func permission(for source: AudioSourceType) -> PermissionPane {
+        source == .microphone ? .microphone : .screenRecording
+    }
+
+    private func isChosen(_ source: AudioSourceType) -> Bool {
+        source == .microphone ? settings.captureMicrophone : settings.captureSystemAudio
+    }
+
+    private func choose(_ source: AudioSourceType, _ chosen: Bool) {
+        switch source {
+        case .microphone: settings.captureMicrophone = chosen
+        case .system: settings.captureSystemAudio = chosen
         }
+    }
+
+    /// Offered, not opened: going to System Settings is the user's decision.
+    private func reportMissingPermission(_ source: AudioSourceType, askedBefore: Bool = false) {
+        switch source {
+        case .microphone where Permissions.microphoneStatus == .notDetermined:
+            statusMessage = .problem("麥克風尚未授權，請把開關關掉再打開 Mic is not allowed yet: switch it off and on to be asked")
+        case .microphone:
+            statusMessage = .problem("沒有麥克風權限，請在設定中允許 The microphone is not allowed. Allow it in Settings.")
+            statusAction = .microphone
+        case .system:
+            statusMessage = .problem(Permissions.screenRecordingHint(askedBefore: askedBefore))
+            statusAction = .screenRecording
+        }
+    }
+
+    /// Returns whether the source is open. Never asks for permission.
+    private func openSource(_ source: AudioSourceType) async -> Bool {
+        let token = sourceGenerations[source, default: 0]
+        do {
+            try await router.enable(source)
+            guard token == sourceGenerations[source, default: 0] else { return false }
+            setSource(source, open: true)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard token == sourceGenerations[source, default: 0] else { return false }
+            statusMessage = .problem("\(Self.name(of: source)): \(error.localizedDescription)")
+            if source == .system { statusAction = .screenRecording }
+            return false
+        }
+    }
+
+    private func closeSource(_ source: AudioSourceType) {
+        sourceGenerations[source, default: 0] &+= 1
+        router.disable(source)
+        setSource(source, open: false)
+    }
+
+    private func closeSources() { AudioSourceType.allCases.forEach(closeSource) }
+
+    private func setSource(_ source: AudioSourceType, open: Bool) {
+        switch source {
+        case .microphone:
+            micEnabled = open
+            if !open { levels.mic = 0 }
+        case .system:
+            systemEnabled = open
+            echoLock.withLock { systemSourceOn = open }
+            if !open { levels.system = 0 }
+        }
+    }
+
+    /// macOS ended a capture. Reopen it once, unless the user stopped it from the
+    /// menu bar. Three times within 30 seconds means the device is not coming back.
+    private func sourceStopped(_ source: AudioSourceType, byUser: Bool) async {
+        guard !router.activeSources.contains(source) else { return }
+        setSource(source, open: false)
+        guard asrState != .idle, !isStopping else { return }
+        let token = sourceGenerations[source, default: 0]
+        let recent = (reopenedAt[source] ?? []).filter { $0.duration(to: .now) < .seconds(30) }
+        if !byUser, recent.count < 3 {
+            reopenedAt[source] = recent + [.now]
+            // A device that just appeared needs a moment before it reports a format.
+            try? await Task.sleep(for: .milliseconds(500))
+            guard token == sourceGenerations[source, default: 0] else { return }
+            if await openSource(source) { return }
+            guard token == sourceGenerations[source, default: 0] else { return }
+        }
+        statusMessage = .problem("音訊來源中斷：\(Self.name(of: source))，請重新開關 Audio source stopped. Switch it off and on.")
+    }
+
+    private var reopenedAt: [AudioSourceType: [ContinuousClock.Instant]] = [:]
+
+    /// Listening needs something to listen to.
+    var hasNoSource: Bool { asrState == .listening && !isStopping && !micEnabled && !systemEnabled }
+
+    private func syncOverlayState() {
+        overlay.model.listenState = captionModelLoadFailed ? .failed
+            : hasNoSource ? .noSource : asrState.overlayListenState
     }
 
     private func updateLevel(_ source: AudioSourceType, _ rms: Float) {
@@ -2460,14 +2574,13 @@ final class CaptureViewModel: ObservableObject {
             for index in 1...8 {
                 guard let self else { return }
                 let id = UUID()
-                self.overlay.model.applyInterim(utteranceId: id, source: .system,
+                self.overlay.model.applyInterim(id: id, source: .system,
                                                english: "Live sentence \(index)", chinese: "即時字幕第 \(index) 句",
                                                expectsTranslation: true)
                 do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
-                self.overlay.model.applyCommit(utteranceId: id, source: .system,
-                                              sentences: [(key: id, english: "Final sentence \(index)")],
+                self.overlay.model.applyCommit(id: id, source: .system, english: "Final sentence \(index)",
                                               expectsTranslation: true)
-                self.overlay.model.applyTranslation(key: id, text: "完整字幕第 \(index) 句")
+                self.overlay.model.applyTranslation(id: id, text: "完整字幕第 \(index) 句")
             }
         }
     }

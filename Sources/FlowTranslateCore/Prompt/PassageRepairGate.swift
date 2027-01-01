@@ -241,7 +241,7 @@ public enum PassageRepairGate {
         let corr = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !orig.isEmpty, !corr.isEmpty else { return .empty }
         guard corr != orig else { return .unchanged }
-        if PromptRepairGate.readsAsMeta(corr) { return .meta }
+        if PromptRepairGate.readsAsMeta(corr, original: orig) { return .meta }
         if SimplifiedChineseDetector.introducesSimplified(original: orig, corrected: corr) {
             return .simplifiedChinese
         }
@@ -266,9 +266,13 @@ public enum PassageRepairGate {
             invented: .numberInvented, dropped: .numbersDropped
         ) { return rejection }
 
+        let dictated = identifiers(in: orig)
+        let spelledOut = spokenNames(in: orig)
         if let rejection = subsetRejection(
-            original: Array(PromptRepairGate.codeTokens(orig)),
-            corrected: Array(PromptRepairGate.codeTokens(corr)),
+            original: Array(dictated),
+            corrected: identifiers(in: corr).filter {
+                dictated.contains($0) || !spelledOut.contains($0)
+            },
             allowance: budget.dropAllowance,
             invented: .identifierInvented, dropped: .identifiersDropped
         ) { return rejection }
@@ -478,6 +482,42 @@ public enum PassageRepairGate {
         let vanished = remaining.values.reduce(0, +)
         return vanished > allowance ? dropped : nil
     }
+
+    /// Identifiers as this gate compares them.
+    ///
+    /// Chinese is blanked first because it has no word boundary: "用GitHub的" would
+    /// read as one name. Bare numbers are left to the number rule, but not
+    /// `1.4.2`: that rule ignores order, so `1.2.4` would pass it.
+    static func identifiers(in text: String) -> Set<String> {
+        let latin = String(text.map { TokenEstimator.isCJK($0) ? " " : $0 })
+        return PromptRepairGate.codeTokens(latin)
+            .subtracting(TranscriptCorrectionGate.digitRuns(latin))
+    }
+
+    /// Every name the speaker may have said as separate words: one to six
+    /// neighbouring words run together, so that restoring `API`, `GitHub` or
+    /// `Sources/Uploader.swift` ("sources uploader dot swift") is not invention.
+    /// Digits alone are no name: "1 5" must not vouch for `1.5`.
+    static func spokenNames(in text: String) -> Set<String> {
+        var names: Set<String> = []
+        let phrases = text.lowercased().split {
+            $0.isNewline || ",;!?".contains($0) || TokenEstimator.isCJK($0)
+        }
+        for phrase in phrases {
+            let words = phrase.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            for start in words.indices {
+                for end in start..<min(start + 6, words.count) {
+                    let run = words[start...end]
+                    guard run.contains(where: { $0.contains(where: \.isLetter) }) else { continue }
+                    names.insert(run.joined())
+                    names.insert(run.filter { !spokenSeparators.contains($0) }.joined())
+                }
+            }
+        }
+        return names
+    }
+
+    static let spokenSeparators: Set<String> = ["dot", "slash", "dash", "underscore"]
 
     static func counted(_ tokens: [String]) -> [String: Int] {
         tokens.reduce(into: [:]) { $0[$1, default: 0] += 1 }

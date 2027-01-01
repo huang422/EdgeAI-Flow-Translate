@@ -92,9 +92,6 @@ struct CounterIntuitiveRenderingTests {
         #expect(content.contains("NO_DEPS"))
     }
 
-    /// The symbol *and* the reason, at the mode where the rulebook resolves the
-    /// symbol. Spelling the rule out as well bought nothing the encoding study
-    /// could measure and cost four times the tokens.
     /// The prompt carries the symbol alone; the reason is fixed content and
     /// lives in the rules file the project loads once per session.
     @Test("a counter-intuitive rule compresses to a bare symbol")
@@ -368,11 +365,8 @@ struct OpusFiveConformanceTests {
     /// The systemic version of the check above, so a new rule cannot ship a
     /// positive form that silently deletes its own constraint.
     ///
-    /// The hand-written list caught three rules. This catches all of them, and
-    /// found fifteen: every `NO_*` rule in the library had been reframed into a
-    /// sentence that no longer forbade anything, which is what a live eval run
-    /// reported as `NEGATION LOST — meaning inverted` on the two most ordinary
-    /// requests in the corpus.
+    /// A `NO_*` rule reframed into a sentence that forbids nothing inverts what the
+    /// user asked for.
     @Test("every positive form in the library conforms")
     func libraryPositiveFormsConform() {
         let issues = book.rules.flatMap { $0.positiveFormIssues() }

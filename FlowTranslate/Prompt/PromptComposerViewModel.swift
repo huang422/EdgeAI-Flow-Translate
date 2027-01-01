@@ -14,10 +14,7 @@ import FlowTranslateCore
 /// low-priority queue is not good enough here.
 ///
 /// Dictation captures through the **same `AudioRouter` a meeting uses**, so the
-/// microphone gets the same fixed gain, auto-gain and soft limiter the meeting
-/// path applies. See `DictationSession.router`: the earlier private-`MicCapture`
-/// arrangement meant the same voice arrived quieter and unprocessed, which is
-/// precisely what the voice-activity gate drops and the acoustic model mishears.
+/// microphone gets the same fixed gain, auto-gain and soft limiter.
 @MainActor
 final class PromptComposerViewModel: ObservableObject {
 
@@ -26,18 +23,14 @@ final class PromptComposerViewModel: ObservableObject {
         /// ASR weights are loading. Shown honestly rather than pretending to listen.
         case warming
         case listening
-        /// Input closed, waiting out the drain for the sentence still decoding.
-        ///
-        /// Its own case rather than borrowing `listening`, for the same reason
-        /// `QuickDictationController` gives: the Dictate button decides what a
-        /// click does from the phase, so leaving it on `listening` let a second
-        /// click start a second drain over the same session and reassign `work`
-        /// out from under the first one's tidy pass.
+        /// Input closed, waiting for the sentence still decoding.
         case finishing
         /// Repairing the dictated transcript before it is shown for review.
         case tidying(fraction: Double)
         /// Compiling, with the number of tokens produced so far.
         case compiling(tokens: Int)
+        /// Cancelled, waiting for the generation to stop.
+        case cancelling
 
         var isBusy: Bool { self != .idle }
     }
@@ -61,7 +54,7 @@ final class PromptComposerViewModel: ObservableObject {
     @Published private(set) var findings: [LintFinding] = []
     @Published private(set) var artifact: PromptArtifact?
     @Published private(set) var comparison: TokenComparison?
-    @Published private(set) var statusMessage: String = ""
+    @Published private(set) var statusMessage: StatusLine = ""
     /// Bumped on every rulebook mutation, so anything caching a *render* of the
     /// book can key on it.
     ///
@@ -98,20 +91,29 @@ final class PromptComposerViewModel: ObservableObject {
     private let repairer: PromptTextRepairer
     /// Drives the repair. Shared with the ⌃⌥Space hotkey so both behave alike.
     private var tidier: TranscriptTidier {
-        TranscriptTidier(repairer: repairer, prepareModel: prepareModel)
+        TranscriptTidier(repairer: repairer, prepareModel: preparingModelOnPage)
+    }
+
+    /// `prepareModel`, with a real wait named here: the app's model status line is
+    /// on another page.
+    private func preparingModelOnPage() async -> String? {
+        guard !qwenHost.isLoaded else { return await prepareModel() }
+        let waiting: StatusLine = "準備語言模型 Preparing model…"
+        statusMessage = waiting
+        let failure = await prepareModel()
+        if statusMessage == waiting { statusMessage = "" }
+        return failure
     }
     private let cleaner = SpokenNoiseCleaner()
-    /// Whether something else currently owns the shared models — a meeting, a
-    /// summary, a bulk download, or the dictation hotkey. The composer only
-    /// reads this; it never mutates the state behind it.
-    /// Names what is holding the shared models, or nil when nothing is.
+    /// Names what is holding the shared models — a meeting, a summary, a bulk
+    /// download, or the dictation hotkey — or nil when nothing is.
     private let blockedBy: @MainActor () -> String?
     /// Signals that the shared models are no longer needed, so the owner can
     /// schedule their release.
     private let didFinishWork: @MainActor () -> Void
     /// Loads the shared model through the owner, inheriting its failure budget,
     /// its single load task and its wait on the at-Start prefetch.
-    private let prepareModel: (@MainActor () async -> String?)?
+    private let prepareModel: @MainActor () async -> String?
 
     /// Read live from the owner rather than held as a snapshot.
     ///
@@ -122,8 +124,8 @@ final class PromptComposerViewModel: ObservableObject {
     /// staleness structurally impossible instead of a rule to remember.
     private let settingsProvider: @MainActor () -> CaptionSettings
     private var settings: CaptionSettings { settingsProvider() }
-    /// Whatever model work is in flight — tidying or compiling. One handle so
-    /// `cancelAndDrain` can never miss a generation.
+    /// Whatever is in flight: opening or finishing a dictation, tidying, compiling.
+    /// One handle, so `cancelAndDrain` can never miss a generation.
     private var work: Task<Void, Never>?
     /// Debounces saving and re-rendering while the rulebook is being edited.
     private var rulebookCommit: Task<Void, Never>?
@@ -143,13 +145,15 @@ final class PromptComposerViewModel: ObservableObject {
         settings: @escaping @MainActor () -> CaptionSettings,
         blockedBy: @escaping @MainActor () -> String?,
         didFinishWork: @escaping @MainActor () -> Void = {},
-        prepareModel: (@MainActor () async -> String?)? = nil
+        prepareModel: @escaping @MainActor () async -> String?
     ) {
         self.prepareModel = prepareModel
         // The engine is chosen per session, not per launch: the factory reads
         // the setting each time `start` runs, so switching it in Settings takes
         // effect on the next dictation.
-        self.dictation = DictationSession(router: router) { [settings] in
+        self.dictation = DictationSession(
+            router: router, ensureMicrophone: { await Permissions.ensureMicrophone() }
+        ) { [settings] in
             DictationEngineFactory.make(
                 for: settings(), asr: asr, tier: PromptDictation.tier
             )
@@ -166,12 +170,24 @@ final class PromptComposerViewModel: ObservableObject {
         // mixed-language build writes Mandarin in Simplified, and this app's
         // input is Traditional Chinese or English. Only the script changes.
         dictation.onInterim = { [weak self] text in
-            self?.interimText = TraditionalChineseGuard.normalizingScript(text)
+            guard let self else { return }
+            self.interimText = TraditionalChineseGuard.normalizingScript(text)
+            // The drain can still revise the last sentence without finalizing it.
+            if self.phase == .finishing { self.carryInterim() }
         }
         dictation.onFinalized = { [weak self] text in
             self?.interimText = ""
             self?.drainFinalizedText = true
             self?.append(dictated: TraditionalChineseGuard.normalizingScript(text))
+        }
+        dictation.onDownloadProgress = { [weak self] fraction in
+            guard let self, self.phase == .warming else { return }
+            self.statusMessage = fraction < 1
+                ? "下載語音模型 Downloading speech model… \(Int(fraction * 100))%" : ""
+        }
+        dictation.onFailure = { [weak self] cause in
+            guard let self, self.phase == .listening else { return }
+            self.stopDictation(endedBy: cause)
         }
         dictation.onStateChange = { [weak self] state in
             guard let self else { return }
@@ -197,6 +213,8 @@ final class PromptComposerViewModel: ObservableObject {
     var canRecord: Bool { blockedBy() == nil && phase == .idle }
     var canCompile: Bool { blockedBy() == nil && phase == .idle && !inputText.trimmed.isEmpty }
     var isBusy: Bool { phase.isBusy }
+    /// A wait that `cancelWork()` can end.
+    var isWaiting: Bool { phase != .idle && phase != .listening }
 
     var blockedReason: String? {
         blockedBy().map { "\($0)，請先停止 stop it first" }
@@ -232,10 +250,7 @@ final class PromptComposerViewModel: ObservableObject {
                 // leave a half-translated prompt looking like the setting only
                 // works on some sections.
                 render()
-                statusMessage = "已切換輸出語言，但現在無法重新編譯"
-                    + (blockedReason.map { "（\($0)）" } ?? "")
-                    + "，需求內容仍是上一次編譯的語言。"
-                    + " Switched, but the body needs another compile."
+                statusMessage = .problem("輸出語言已切換，請再編譯一次 The output language changed. Compile again to translate the text.")
                 return
             }
             compile()
@@ -265,93 +280,111 @@ final class PromptComposerViewModel: ObservableObject {
 
     // MARK: - Dictation
 
-    func startDictation() async {
+    func startDictation() {
         guard canRecord else { return }
+        phase = .warming
         statusMessage = ""
         interimText = ""
-        do {
-            // The tier travels with the engine now (see `DictationEngineFactory`),
-            // and it is `PromptDictation.tier` for both entry points rather than
-            // the caption tier. Reading `settings.asrTier` here meant the tab and
-            // the hotkey loaded two different ~600 MB variants of the same model,
-            // and `prewarmDictationASR` warmed the one the tab did not use.
-            try await dictation.start(language: dictationLanguage)
-            // Read once the engine exists, so the joins below match how this
-            // recognizer segments.
-            segmentsCarryOwnSpacing = dictation.segmentsCarryTheirOwnSpacing ?? false
-        } catch {
-            phase = .idle
-            statusMessage = error.localizedDescription
+        carriedInterim = ""
+        heardSpeech = false
+        work = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.dictation.start(language: PromptDictation.language(for: self.settings))
+            } catch is CancellationError {
+                // Whoever ended it owns the phase now.
+            } catch {
+                self.phase = .idle
+                self.statusMessage = .problem(error.localizedDescription)
+            }
         }
     }
 
-    /// Stop dictating and hand the transcript to the repair pass.
-    ///
-    /// `settle()`, not `stop()`. The two differ by one thing that decides whether
-    /// the feature works: `stop()` closes the input **and** gives back
-    /// `asr.onEvent` in the same turn, but the pipeline still runs one last
-    /// `finalizeUtterance` for the audio it already took in — the sentence being
-    /// spoken when the button was pressed — and that lands ~600 ms later, on a
-    /// handler that now belongs to the meeting view model, which drops it because
-    /// no meeting is running. The sentence vanished with nothing said, and a short
-    /// dictation is frequently only that sentence.
-    ///
-    /// The microphone still closes in this turn (`closeInput`, inside `settle`),
-    /// because the recording indicator going out is how the user knows the click
-    /// registered; only the handover waits.
-    ///
-    /// The un-finalized text is kept as a fallback for the same reason
-    /// `QuickDictationController.finish` keeps it: the drain finalizes the
-    /// utterance in almost every case, and when it does not, the words the user
-    /// watched appear are the ones they would otherwise lose.
-    func stopDictation() async {
-        guard phase == .listening || phase == .warming else { return }
-        let pending = interimText.trimmingCharacters(in: .whitespacesAndNewlines)
-        interimText = ""
+    /// Stop dictating, keep every word heard, and repair them.
+    func stopDictation(endedBy cause: DictationSession.Interruption? = nil) {
+        if phase == .warming {
+            // The microphone never opened, so there is nothing to wait for or tidy.
+            work?.cancel()
+            work = nil
+            dictation.stop()
+            // The session reports nothing when its start had not begun yet.
+            phase = .idle
+            statusMessage = ""
+        }
+        guard phase == .listening else { return }
         phase = .finishing
-        // Armed in the same breath as the interim, so "did the drain finalize
-        // anything?" is answered from exactly the moment it was set aside. A
-        // `contains` test cannot answer it: finalizing is where wording,
-        // punctuation and capitalization get revised, so a volatile result and
-        // the final it becomes are *supposed* to differ.
-        // `DictationTranscriptAssembler` owns this decision and is tested on it;
-        // `QuickDictationController.finish` takes the same path.
+        carryInterim()
+        // In this turn: the recording indicator going out is how the user knows the
+        // click registered.
+        dictation.closeInput()
+        work = Task { [weak self] in
+            guard let self else { return }
+            // Its own task, so a meeting that cancels this one still leaves the last
+            // sentence in the box.
+            guard await Task(operation: { await self.dictation.settle() }).value else { return }
+            self.keepDictatedText()
+            guard self.heardSpeech, cause == nil, !Task.isCancelled, self.blockedBy() == nil else {
+                self.endWork(cause.map { .problem($0.message) }
+                             ?? (self.heardSpeech ? "" : "沒有聽到內容 Nothing was heard"))
+                return
+            }
+            await self.tidyTranscript()
+        }
+    }
+
+    private func carryInterim() {
+        carriedInterim = interimText
         drainFinalizedText = false
-        await dictation.settle()
+    }
+
+    /// Put the last sentence in the box when the drain did not finalize it.
+    private func keepDictatedText() {
         let assembled = DictationTranscriptAssembler.assemble(
             transcript: inputText,
-            carriedInterim: pending,
+            carriedInterim: carriedInterim,
             drainProducedText: drainFinalizedText,
-            segmentsCarryOwnSpacing: segmentsCarryOwnSpacing)
+            segmentsCarryOwnSpacing: dictation.segmentsCarryOwnSpacing,
+            startsDictation: !heardSpeech)
         if assembled != inputText.trimmed {
             noteDictatedOrigin()
             inputText = assembled
         }
-        // The drain can deliver one more partial before it stops, and nothing
-        // downstream clears it — the live line would sit under the request box
-        // for the whole tidy pass.
         interimText = ""
-        // Not routed through `tidy()`: the ASR has not necessarily reported
-        // `.idle` yet, so `canCompile` may still be false. Nothing else can be
-        // running here — the dictation session held the microphone.
-        beginTidy()
+        carriedInterim = ""
+    }
+
+    /// Stop waiting and keep the text.
+    func cancelWork() {
+        switch phase {
+        case .warming:
+            stopDictation()
+        case .finishing:
+            work?.cancel()
+            work = nil
+            dictation.stop()
+            keepDictatedText()
+            endWork("已取消，內容保留 Cancelled, your text is kept")
+        case .tidying, .compiling:
+            // Idle only once the generation has really stopped.
+            phase = .cancelling
+            work?.cancel()
+        case .idle, .listening, .cancelling:
+            break
+        }
+    }
+
+    /// Every wait on the shared model ends here, so its release is always armed.
+    private func endWork(_ message: StatusLine = "") {
+        statusMessage = message
+        phase = .idle
+        didFinishWork()
     }
 
     /// Start a repair pass from the Tidy button.
     func tidy() {
         guard canCompile else { return }
-        beginTidy()
-    }
-
-    /// Claims the phase synchronously, then starts the work.
-    ///
-    /// Mirrors `compile()`: taking the phase before creating the task closes the
-    /// window where a second tap still passed `canCompile`, overwrote `work` and
-    /// orphaned the first pass into an untracked generation that
-    /// `cancelAndDrain` could no longer wait for.
-    private func beginTidy() {
+        // Claimed before the task runs, or a second tap would start a second pass.
         phase = .tidying(fraction: 0)
-        statusMessage = ""
         work = Task { [weak self] in await self?.tidyTranscript() }
     }
 
@@ -368,16 +401,13 @@ final class PromptComposerViewModel: ObservableObject {
     /// *and* restructure *and* translate *and* emit strict JSON in a single pass
     /// is what made the earlier output poor; each pass alone is well within what
     /// the model does reliably.
-    func tidyTranscript() async {
+    private func tidyTranscript() async {
         let raw = inputText.trimmed
-        guard !raw.isEmpty else { phase = .idle; return }
 
         // `cleanup` is itself origin-aware and returns typed text untouched, so
         // it is safe to call unconditionally.
         let cleaned = cleaner.cleanup(raw, origin: origin)
-        guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            phase = .idle; return
-        }
+        guard !cleaned.trimmed.isEmpty else { endWork(); return }
 
         phase = .tidying(fraction: 0)
         statusMessage = ""
@@ -393,23 +423,21 @@ final class PromptComposerViewModel: ObservableObject {
             }
         )
 
-        guard !Task.isCancelled else { phase = .idle; didFinishWork(); return }
+        guard !Task.isCancelled else {
+            endWork("已取消，內容保留 Cancelled, your text is kept")
+            return
+        }
         // Do not overwrite what the user has typed since. Tidy runs for seconds, and the field stays editable
         // throughout on purpose — the exclusion here is about the GPU, not the
         // keyboard. Writing the pass's own snapshot back regardless would delete
         // whatever was added while it ran, which is the one outcome a "tidy up my
         // text" button must never have.
         guard inputText.trimmed == raw else {
-            statusMessage = "整理完成，但你在期間改過內容，已保留你的版本。"
-                + " Kept your edits — tidy discarded its own result."
-            phase = .idle
-            didFinishWork()
+            endWork("整理期間你改過內容，已保留你的版本 You edited the text meanwhile, so your version was kept")
             return
         }
         inputText = report.text
-        statusMessage = Self.tidySummary(report)
-        phase = .idle
-        didFinishWork()
+        endWork(Self.tidySummary(report))
     }
 
     /// Say what happened — every outcome, including "nothing to fix".
@@ -418,53 +446,55 @@ final class PromptComposerViewModel: ObservableObject {
     /// indistinguishable from "there was nothing to fix", and lets a gate quietly
     /// rejecting every repair go unnoticed. The passage gate has a dozen rules and
     /// every one of them is silent on its own.
-    static func tidySummary(_ report: TranscriptTidier.Report) -> String {
-        if report.modelSilent { return "模型無法使用，內容保持原樣 Model unavailable" }
-
-        var parts: [String] = []
-        if report.passagesRepaired > 0 || report.sentencesRepaired > 0 {
-            parts.append("整理完成")
+    static func tidySummary(_ report: TranscriptTidier.Report) -> StatusLine {
+        if report.modelSilent {
+            return .problem("模型無法使用，內容沒有改變 The model is unavailable, so nothing was changed")
         }
+
+        func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
+        var chinese: [String] = [], english: [String] = []
+        if report.changedAnything { chinese.append("整理完成"); english.append("Tidied") }
         if !report.fallbacks.isEmpty {
             // Name what the safety gate threw away. Without this, a gate
             // rejecting everything looks exactly like a model with nothing to fix.
-            let detail = Dictionary(grouping: report.fallbacks, by: { $0 })
-                .map { "\(describe($0.key))×\($0.value.count)" }
-                .sorted()
-                .joined(separator: "、")
-            parts.append("\(report.fallbacks.count) 段整段修正被安全檢查擋下（\(detail)），已改用逐句修正")
+            let reasons = Set(report.fallbacks).sorted { $0.rawValue < $1.rawValue }.map(describe)
+            chinese.append("\(report.fallbacks.count) 段改用逐句修正（\(reasons.map(\.chinese).joined(separator: "、"))）")
+            english.append("\(count(report.fallbacks.count, "passage")) repaired by sentence (\(reasons.map(\.english).joined(separator: ", ")))")
         }
         if report.sentencesRepaired > 0 {
-            parts.append("逐句修正了 \(report.sentencesRepaired) 句")
+            chinese.append("修正 \(report.sentencesRepaired) 句")
+            english.append("\(count(report.sentencesRepaired, "sentence")) fixed")
         }
         if !report.sentenceRejections.isEmpty {
-            parts.append("另有 \(report.sentenceRejections.count) 句的修正被擋下")
+            chinese.append("\(report.sentenceRejections.count) 句維持原樣")
+            english.append("\(count(report.sentenceRejections.count, "sentence")) left as is")
         }
-        if parts.isEmpty { parts.append("模型判斷沒有明顯錯誤") }
-        return parts.joined(separator: "；")
+        if chinese.isEmpty { return "沒有需要修改的地方 Nothing to fix" }
+        return "\(chinese.joined(separator: "，")) \(english.joined(separator: ", "))"
     }
 
-    /// Plain-language reason, so the message says what to do about it.
-    static func describe(_ rejection: PassageRepairGate.Rejection) -> String {
+    /// Why a repair was rejected, short enough for the dictation panel.
+    static func describe(_ rejection: PassageRepairGate.Rejection) -> (chinese: String, english: String) {
         switch rejection {
-        case .empty: return "回了空白"
-        case .unchanged: return "沒有變化"
-        case .meta: return "模型在說明而非修正"
-        case .simplifiedChinese: return "輸出成簡體"
-        case .lengthRatio: return "長度變化過大"
-        case .numberInvented: return "憑空多出數字"
-        case .numbersDropped: return "刪掉太多數字"
-        case .identifierInvented: return "憑空多出識別字"
-        case .identifiersDropped: return "刪掉太多識別字"
-        case .negationLost: return "把否定改成了肯定"
-        case .contentAdded: return "多寫了內容"
-        case .looped: return "輸出開始重複"
-        case .truncated: return "輸出被長度上限截斷"
-        case .tooDifferent: return "改動幅度過大"
+        case .empty: return ("沒有輸出", "no output")
+        case .unchanged: return ("沒有變化", "no change")
+        case .meta: return ("輸出是說明文字", "it explained instead")
+        case .simplifiedChinese: return ("輸出成簡體", "Simplified Chinese")
+        case .lengthRatio: return ("長度差太多", "the length changed")
+        case .numberInvented: return ("多出數字", "it added a number")
+        case .numbersDropped: return ("少了數字", "it lost numbers")
+        case .identifierInvented: return ("多出名稱", "it added a name")
+        case .identifiersDropped: return ("少了名稱", "it lost names")
+        case .negationLost: return ("否定變肯定", "it lost a \"not\"")
+        case .contentAdded: return ("多寫了內容", "it added content")
+        case .looped: return ("一直重複", "it repeated itself")
+        case .truncated: return ("輸出不完整", "it was cut off")
+        case .tooDifferent: return ("改動太大", "it changed too much")
         }
     }
 
     private func append(dictated text: String) {
+        let startsDictation = !heardSpeech
         noteDictatedOrigin()
         // A draft holding nothing but whitespace is an empty draft — the
         // dictation starts it rather than being indented by what was left in the
@@ -474,49 +504,34 @@ final class PromptComposerViewModel: ObservableObject {
         // of it. A second copy of the rule here is what put a space inside every
         // Chinese sentence, and two copies cannot be kept agreeing.
         inputText = DictationTranscriptAssembler.join(
-            draft, text, segmentsCarryOwnSpacing: segmentsCarryOwnSpacing)
+            draft, text, segmentsCarryOwnSpacing: dictation.segmentsCarryOwnSpacing,
+            startsDictation: startsDictation)
     }
 
     /// Record that some of what is now in the draft was spoken.
-    ///
-    /// Separate from `append` because the finish path assigns the assembled text
-    /// rather than appending to it, and still has to flip the origin.
     private func noteDictatedOrigin() {
+        heardSpeech = true
         origin = inputText.trimmed.isEmpty ? .speech : (origin == .typed ? .mixed : origin)
     }
 
-    /// Whether the running engine's segments already carry the spacing that
-    /// belongs between them. Remembered so it survives the engine being released
-    /// before the last join.
-    private var segmentsCarryOwnSpacing = false
+    /// Whether this dictation produced any words. Without them a Stop must not
+    /// tidy text the user only typed.
+    private var heardSpeech = false
 
-    /// Whether the engine finalized anything after the interim was set aside.
-    ///
-    /// Reported by the recognizer rather than inferred from the draft's length:
-    /// `inputText` is bound to an editable field, so a keystroke landing during
-    /// the drain would read as a finalize and silently discard the sentence the
-    /// user was still speaking.
+    /// The last un-finalized text once the microphone is closed.
+    private var carriedInterim = ""
+
+    /// Whether the engine finalized anything after that. Reported by the recognizer,
+    /// because the box is editable and its length also changes with typing.
     private var drainFinalizedText = false
-
-    /// Which locale the dictation session runs in.
-    ///
-    /// Defaults to following the meeting language, which costs nothing. `auto`
-    /// handles code-switching but uses the multilingual ship — free when the
-    /// meeting language is already non-Latin, an extra variant download when it
-    /// is English.
-    private var dictationLanguage: String {
-        PromptDictation.language(for: settings)
-    }
 
     // MARK: - Compiling
 
     func compile() {
         guard canCompile else { return }
-        // Claim the phase SYNCHRONOUSLY, before creating the task. Setting it
-        // inside the task body left a window where a second tap still passed
-        // `canCompile`, overwrote `compileTask`, and orphaned the first
-        // generation — which then ran to completion untracked, so
-        // `cancelAndDrain` could not wait for it.
+        // Claim the phase SYNCHRONOUSLY, before creating the task. Set inside the
+        // task body, a second tap could still pass `canCompile`, overwrite `work`
+        // and orphan the first generation, so `cancelAndDrain` could not wait for it.
         phase = .compiling(tokens: 0)
         statusMessage = ""
         work = Task { [weak self] in await self?.runCompile() }
@@ -532,26 +547,18 @@ final class PromptComposerViewModel: ObservableObject {
             request: cleaned,
             language: settings.promptOutputLanguage,
             rulebook: activeRulebook,
-            onDownload: { [weak self] fraction in
-                Task { @MainActor in
-                    self?.statusMessage = "下載 Qwen 模型… \(Int(fraction * 100))%"
-                }
-            },
+            symbolMode: settings.promptSymbolMode,
             onProgress: { [weak self] produced in
                 Task { @MainActor in
                     guard let self, case .compiling = self.phase else { return }
                     self.phase = .compiling(tokens: produced)
                 }
             },
-            prepareModel: prepareModel
+            prepareModel: preparingModelOnPage
         )
 
         guard !Task.isCancelled else {
-            phase = .idle
-            // Even a cancelled compile may have loaded the model, so the release
-            // still has to be armed. Without this, cancelling left ~2.3 GB
-            // resident until the next meeting or the next compile.
-            didFinishWork()
+            endWork("已取消，內容保留 Cancelled, your text is kept")
             return
         }
 
@@ -585,53 +592,35 @@ final class PromptComposerViewModel: ObservableObject {
             statusMessage = PromptLanguageCheck.mismatches(
                 repaired, expected: settings.promptOutputLanguage
             )
-                ? "模型沒有照設定的輸出語言寫（\(settings.promptOutputLanguage.displayName)），"
-                    + "內容語言與標籤不一致。再編譯一次通常就會照做。"
-                    + " The model did not write in the selected output language."
+                ? .problem("模型沒有用選定的語言，請再編譯一次 The model did not use the selected language. Compile again.")
                 : ""
         case .salvaged:
-            statusMessage = "模型輸出無法解析，已從原文重建骨架 Model output could not be parsed"
+            statusMessage = .problem("無法解讀模型的回答，結果由你的原文整理 The model's answer was unreadable, so this is built from your own text")
         case .recovered:
             // Not a failure any more, so it does not read as one. The structure
             // survived; one bullet at the end may not.
-            statusMessage = "需求很長，模型輸出在最後被長度上限截斷 —— 已保留產生完成的部分，"
-                + "最後一項可能缺漏，請檢查一下。"
-                + " Output hit the length cap; everything written before the cut was kept."
+            statusMessage = .problem("需求很長，請檢查最後一項是否完整 A long request: check that the last item is complete")
         case .truncated:
             // Names the actual cause and the actual fix. Reporting this as
             // "unparseable output" sent the user looking for a model problem
             // when the limit was one this code set.
-            statusMessage = "需求太長，模型輸出被長度上限截斷且無法救回，已從原文重建骨架。"
-                + "把需求拆成兩次編譯可得到完整結構。"
-                + " Output hit the length cap — split the request in two."
+            statusMessage = .problem("需求太長，請分成兩次編譯 The request is too long. Compile it in two parts.")
         case let .modelUnavailable(reason):
-            statusMessage = "模型無法使用：\(reason)"
+            statusMessage = .problem(reason)
         }
-        render(baseline: cleaned)
+        render()
         phase = .idle
         didFinishWork()
     }
 
-    /// Cancel any in-flight compile and wait for it to finish.
-    ///
-    /// The meeting must call this before it loads models: unloading the Qwen
-    /// container while a generation is running is the known `GPU.clearCache()`
-    /// crash, so "cancelled" is not enough — the task has to be awaited.
+    /// End everything and wait for it, before a meeting takes the models: unloading
+    /// Qwen under a live generation crashes.
     func cancelAndDrain() async {
-        // Stop the microphone WITHOUT going through `stopDictation()`. That one
-        // begins a tidy pass, which reassigns `work` — so the compile task this
-        // function exists to await was replaced by a brand-new generation and
-        // dropped untracked, leaving it running on the GPU for the caller to
-        // unload the container out from under. Draining is the whole point of
-        // this function; starting new work in it defeated it, and it also ran an
-        // unwanted tidy over the user's draft on every `releaseQwen()`.
-        // Drain first, then stop: a start task still suspended in
-        // `dictation.start` would otherwise resume after the stop and reopen the
-        // microphone on a session this object believes is finished.
+        // Words already spoken are kept; cancelling `work` only skips the tidy pass.
+        stopDictation()
         work?.cancel()
         await work?.value
         work = nil
-        dictation.stop()
         interimText = ""
         countRefinement?.cancel()
         await countRefinement?.value
@@ -640,24 +629,6 @@ final class PromptComposerViewModel: ObservableObject {
     }
 
     // MARK: - Rendering
-
-    func applyAutoFixes() {
-        guard let current = ir else { return }
-        let fixable = findings.filter(\.isAutoFixable)
-        guard !fixable.isEmpty else { return }
-        let fixed = PromptOptimizer.apply(fixable, to: current)
-        ir = fixed
-        findings = PromptOptimizer.lint(fixed)
-        render()
-    }
-
-    func apply(_ finding: LintFinding) {
-        guard let current = ir, finding.isAutoFixable else { return }
-        let fixed = PromptOptimizer.apply([finding], to: current)
-        ir = fixed
-        findings = PromptOptimizer.lint(fixed)
-        render()
-    }
 
     /// Re-render the current IR for the selected agent and re-measure.
     ///
@@ -675,9 +646,8 @@ final class PromptComposerViewModel: ObservableObject {
     /// Symbols against their own expansion is the like-for-like measurement, and
     /// it is also the one Compact Constraint Encoding (arXiv 2604.07192) reports
     /// — a ~71% cut to the constraint portion with no measurable loss of
-    /// compliance. `baseline` is accepted and ignored, for callers that pass the
-    /// raw request.
-    func render(baseline: String? = nil) {
+    /// compliance.
+    func render() {
         guard let current = ir else {
             artifact = nil
             comparison = nil
@@ -753,15 +723,12 @@ final class PromptComposerViewModel: ObservableObject {
     ///
     /// Cached, because this walks `.claude/rules/`, reads every file in it and
     /// reads `AGENTS.md`, and `render()` runs on every keystroke in the rulebook
-    /// editor — which made typing a rule description do a directory enumeration
-    /// and a handful of file reads per character, on the main thread.
+    /// editor, on the main thread.
     ///
     /// Invalidated whenever the project path changes or a sync writes new files,
     /// which are the only two ways the answer can change from inside the app. A
     /// teammate committing a rules file is picked up on the next launch or path
-    /// change; that staleness is the same one the previous code had between two
-    /// renders, and the renderer already degrades safely when a symbol turns out
-    /// to be undefined.
+    /// change.
     private var syncedSymbolsCache: Set<String>?
     private var syncedSymbolsCachedFor: String?
 
@@ -875,18 +842,10 @@ final class PromptComposerViewModel: ObservableObject {
     // MARK: - Reset
 
     func clear() {
-        // Cancel first. A compile or tidy in flight captured the request before
-        // the clear and would finish afterwards, restoring the IR, the artifact
-        // and — during a tidy — the exact text that was just deleted.
-        let wasWorking = phase.isBusy
-        work?.cancel()
+        // Model work ends through `cancelWork()`, which waits for the generation.
+        guard phase == .idle || phase == .listening else { return }
+        dictation.stop()
         countRefinement?.cancel()
-        phase = .idle
-        // Arm the release. Cancelling a generation does not un-load the model,
-        // and the cancelled task returns early past its own `didFinishWork()`, so
-        // nothing else was going to schedule it — Clear during a compile left the
-        // container resident for the rest of the session.
-        if wasWorking { didFinishWork() }
         inputText = ""
         interimText = ""
         origin = .typed

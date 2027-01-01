@@ -42,7 +42,7 @@ enum PromptArtifactWriter {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "選擇 Choose"
-        panel.message = "選擇要安裝 Skill／指令／規則本的專案資料夾"
+        panel.message = "選擇要安裝的專案資料夾 Choose the project folder to install into"
         if let current, !current.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: current)
         }
@@ -66,40 +66,26 @@ enum PromptArtifactWriter {
         return primary
     }
 
-    /// Which files a sync touched, so the UI can say exactly what changed
-    /// rather than "done".
-    struct SyncReport: Sendable, Equatable {
-        var written: [String] = []
-        var createdClaudeBridge = false
-    }
-
-    /// Sync the rulebook to every agent the project uses.
-    ///
-    /// Two files, because the two ecosystems genuinely do not read each other's:
-    /// Claude Code loads `.claude/rules/` at session start and ignores
-    /// `AGENTS.md`; Codex, Cursor, Copilot and Aider read `AGENTS.md` and know
-    /// nothing about `.claude/`. Writing one and calling it done would leave
-    /// half the user's tools unable to resolve a single symbol.
-    @discardableResult
+    /// Sync the rulebook to the file each of the given agents reads: `.claude/rules/`
+    /// for Claude Code, `AGENTS.md` for Codex and the others. Returns the files written.
     static func syncRules(
         _ rulebook: PromptRulebook,
         language: PromptOutputLanguage,
         backends: Set<RuleBackend>,
-        toProjectAt projectRoot: String,
-        createClaudeBridge: Bool = false
-    ) throws -> SyncReport {
+        toProjectAt projectRoot: String
+    ) throws -> [String] {
         let root = URL(fileURLWithPath: projectRoot, isDirectory: true)
         try requireDirectory(root)
-        var report = SyncReport()
+        var written: [String] = []
 
         if backends.contains(.claude) {
             let artifact = PromptRenderer.renderRulebook(rulebook, language: language)
             try writeFile(relative: artifact.relativePath ?? rulebookRelativePath,
                           content: artifact.content, under: root)
-            report.written.append(artifact.relativePath ?? rulebookRelativePath)
+            written.append(artifact.relativePath ?? rulebookRelativePath)
             for companion in artifact.companions {
                 try writeFile(relative: companion.relativePath, content: companion.content, under: root)
-                report.written.append(companion.relativePath)
+                written.append(companion.relativePath)
             }
         }
 
@@ -107,32 +93,17 @@ enum PromptArtifactWriter {
             let path = AgentsFileRenderer.agentsRelativePath
             let url = root.appending(path: path)
             // Read before writing: everything outside the managed block is the
-            // user's and must come back byte-for-byte.
-            let existing = try? String(contentsOf: url, encoding: .utf8)
+            // user's and must come back byte-for-byte. A file in another encoding
+            // throws here, because treating it as missing would overwrite it.
+            let existing = FileManager.default.fileExists(atPath: url.path)
+                ? try String(contentsOf: url, encoding: .utf8) : nil
             let merged = AgentsFileRenderer.merge(
                 rulebook, into: existing, backend: .codex, language: language
             )
             try writeFile(relative: path, content: merged, under: root)
-            report.written.append(path)
-
-            // Only offered when there is no CLAUDE.md at all — never overwrite
-            // instructions the user already wrote.
-            let claudeURL = root.appending(path: AgentsFileRenderer.claudeBridgeRelativePath)
-            if createClaudeBridge, !FileManager.default.fileExists(atPath: claudeURL.path) {
-                try writeFile(relative: AgentsFileRenderer.claudeBridgeRelativePath,
-                              content: AgentsFileRenderer.claudeBridge, under: root)
-                report.written.append(AgentsFileRenderer.claudeBridgeRelativePath)
-                report.createdClaudeBridge = true
-            }
+            written.append(path)
         }
-        return report
-    }
-
-    /// Whether the project already has a `CLAUDE.md`.
-    static func hasClaudeFile(inProjectAt projectRoot: String) -> Bool {
-        let url = URL(fileURLWithPath: projectRoot, isDirectory: true)
-            .appending(path: AgentsFileRenderer.claudeBridgeRelativePath)
-        return FileManager.default.fileExists(atPath: url.path)
+        return written
     }
 
     @discardableResult

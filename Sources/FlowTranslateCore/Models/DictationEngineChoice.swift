@@ -53,4 +53,25 @@ public enum DictationEngineChoice: String, Codable, Sendable, CaseIterable, Iden
 public enum ResolvedDictationEngine: String, Sendable, Equatable {
     case appleSpeech
     case nemotron
+
+    /// The locale to recognize in, for the language code stored in Settings.
+    ///
+    /// The built-in recognizer takes one locale per session, so mixed speech runs
+    /// in the first of the Mac's preferred languages this app writes. No Nemotron
+    /// variant carries `zh-TW`; it runs as `zh-CN` and `TraditionalChineseGuard`
+    /// restores the script.
+    public func recognizerLanguage(
+        stored: String, preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> String {
+        let code = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isMixed = code.isEmpty || code == "auto"
+        switch self {
+        case .nemotron:
+            return isMixed ? "auto" : (code == "zh-TW" ? "zh-CN" : code)
+        case .appleSpeech:
+            guard isMixed else { return code }
+            let first = preferredLanguages.first { $0.hasPrefix("zh") || $0.hasPrefix("en") }
+            return first?.hasPrefix("zh") == true ? "zh-TW" : "en-US"
+        }
+    }
 }
