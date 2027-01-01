@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.2](https://github.com/huang422/EdgeAI-Flow-Translate/compare/v1.4.1...v1.4.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* speed up model loading and live captions ([6f913d6](https://github.com/huang422/EdgeAI-Flow-Translate/commit/6f913d6ffaabefa7bd4e64856f5f8c99c9d4a243))
+
 ## [1.4.1](https://github.com/huang422/EdgeAI-Flow-Translate/compare/v1.4.0...v1.4.1) (2026-11-09)
 
 
